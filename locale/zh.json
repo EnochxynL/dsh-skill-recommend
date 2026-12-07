@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "技能推荐",
+    "description": "根据本机已安装的 skill，在输入框下方推荐今天可以做的事。",
+    "detail": "docs/DETAIL.md"
+  }
+}

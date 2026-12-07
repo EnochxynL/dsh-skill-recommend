@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Skill suggestions",
+    "description": "Suggests what to do today from the skills installed in this Harness, shown below the message box.",
+    "detail": "docs/DETAIL.md"
+  }
+}

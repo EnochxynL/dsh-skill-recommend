@@ -1,0 +1,15 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+lib/
+
+# Editor and OS noise
+.DS_Store
+Thumbs.db
+*.log
+
+# Local scratch
+_tmp/
+*.local.*
