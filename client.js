@@ -1,4 +1,4 @@
-// v0.1.3: hero-only recommendation card backed by a prebuilt pool.
+// v0.1.4: hero-only recommendation card backed by a prebuilt pool.
 //
 // Slot: conversation.input.dock — the only full-width slot that renders on the
 // blank home (composer.dock needs an existing Session, hero.frame does not
@@ -7,9 +7,10 @@
 // Lifecycle: this card helps write the FIRST prompt. It renders only while the
 // Session is blank and no prompt has been attempted, and unmounts otherwise.
 //
-// Data: the host builds a pool once per catalogue and cheaply selects rows from
-// it, so "换一换" is a reshuffle rather than a regeneration — one request, no
-// model call, no waiting.
+// Two controls, deliberately different in cost:
+//   换一换 — move the selection cursor inside the existing pool. Milliseconds.
+//   想一想 — drop the pool and rebuild it. May spend a model call, so it is the
+//            only path that does.
 window.__ModuleLoader__.load({
   id: '@local/dsh-skill-suggest',
   factory(require) {
@@ -68,6 +69,25 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function Action({ label, busyLabel, busy, onClick, title }) {
+      return h('button', {
+        type: 'button',
+        onClick,
+        disabled: busy,
+        title,
+        style: {
+          border: 'none',
+          background: 'transparent',
+          color: 'inherit',
+          cursor: busy ? 'default' : 'pointer',
+          font: 'inherit',
+          fontSize: '11px',
+          opacity: busy ? 0.5 : 1,
+          padding: '0 4px',
+        },
+      }, busy ? busyLabel : label)
+    }
+
     function SuggestCard(props) {
       const actions = props && props.inputActions
       const session = props && props.session
@@ -85,49 +105,39 @@ window.__ModuleLoader__.load({
         return parts.length ? '?' + parts.join('&') : ''
       }, [sessionId])
 
+      /** Poll until the host reports a decision, then settle. */
+      const poll = React.useCallback(async (extra, isCancelled) => {
+        for (let i = 0; i < MAX_POLLS; i += 1) {
+          if (isCancelled()) return
+          try {
+            const res = await fetch(ROUTE + query(extra), { headers: { accept: 'application/json' } })
+            const body = await res.json()
+            if (body && body.ready === true) { setState({ phase: 'ready', data: body }); return }
+            if (body && body.terminal === true) { setState({ phase: 'failed', data: null }); return }
+            setState({ phase: 'pending', data: null })
+          } catch (error) {
+            setState({ phase: 'pending', data: null })
+          }
+          await new Promise((resolve) => setTimeout(resolve, POLL_MS))
+        }
+        if (!isCancelled()) setState({ phase: 'timeout', data: null })
+      }, [query])
+
       React.useEffect(() => {
         if (!visible) return undefined
         let cancelled = false
-        let timer = null
-        let polls = 0
-
-        const tick = async () => {
-          polls += 1
-          try {
-            const res = await fetch(ROUTE + query(), { headers: { accept: 'application/json' } })
-            if (cancelled) return
-            const body = await res.json()
-            if (body && body.ready === true) {
-              setState({ phase: 'ready', data: body })
-              return
-            }
-            // A terminal failure must stop the poll loop: retrying a 402 or a
-            // malformed answer every three seconds helps nobody.
-            if (body && body.terminal === true) {
-              setState({ phase: 'failed', data: null })
-              return
-            }
-            setState({ phase: 'pending', data: null })
-          } catch (error) {
-            if (cancelled) return
-            setState({ phase: 'pending', data: null })
-          }
-          if (!cancelled && polls < MAX_POLLS) timer = setTimeout(tick, POLL_MS)
-          else if (!cancelled) setState({ phase: 'timeout', data: null })
-        }
-
         setState({ phase: 'pending', data: null })
-        void tick()
-        return () => { cancelled = true; if (timer) clearTimeout(timer) }
-      }, [visible, query])
+        void poll('', () => cancelled)
+        return () => { cancelled = true }
+      }, [visible, poll])
 
-      // Reshuffle from the pool: the host already has the candidates, so this
-      // is one cheap request rather than another generation.
-      const shuffle = React.useCallback(async () => {
+      /** Reshuffle inside the pool: one cheap request, no model call. */
+      const reshuffle = React.useCallback(async () => {
         if (busy) return
         setBusy(true)
         try {
-          const res = await fetch(ROUTE + query('shuffle=1'), { headers: { accept: 'application/json' } })
+          const next = (state.data && typeof state.data.offset === 'number' ? state.data.offset : 0) + 1
+          const res = await fetch(ROUTE + query('cursor=' + String(next)), { headers: { accept: 'application/json' } })
           const body = await res.json()
           if (body && body.ready === true) setState({ phase: 'ready', data: body })
           else if (body && body.terminal === true) setState({ phase: 'failed', data: null })
@@ -136,7 +146,22 @@ window.__ModuleLoader__.load({
         } finally {
           setBusy(false)
         }
-      }, [busy, query])
+      }, [busy, query, state.data])
+
+      /** Think again: drop the pool and let the host rebuild it. */
+      const rethink = React.useCallback(async () => {
+        if (busy) return
+        setBusy(true)
+        setState({ phase: 'pending', data: null })
+        let cancelled = false
+        try {
+          await fetch(ROUTE + query('rebuild=1'), { headers: { accept: 'application/json' } })
+          await poll('', () => cancelled)
+        } finally {
+          cancelled = true
+          setBusy(false)
+        }
+      }, [busy, poll, query])
 
       if (!visible) return null
       if (state.phase === 'empty' || state.phase === 'timeout' || state.phase === 'failed') return null
@@ -169,7 +194,7 @@ window.__ModuleLoader__.load({
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
-              padding: '2px 10px 4px',
+              padding: '2px 8px 4px',
               fontSize: '11px',
               color: 'var(--dsw-alias-text-secondary, inherit)',
               opacity: 0.85,
@@ -177,21 +202,22 @@ window.__ModuleLoader__.load({
           },
             h('span', null, state.phase === 'ready' ? '今天可以做' : '今天可以做 · 正在挑选…'),
             state.phase === 'ready'
-              ? h('button', {
-                type: 'button',
-                onClick: () => { void shuffle() },
-                disabled: busy,
-                title: '从同一批候选里换一组，不重新生成',
-                style: {
-                  border: 'none',
-                  background: 'transparent',
-                  color: 'inherit',
-                  cursor: busy ? 'default' : 'pointer',
-                  font: 'inherit',
-                  opacity: busy ? 0.5 : 1,
-                  padding: '0 2px',
-                },
-              }, busy ? '换一换…' : '换一换')
+              ? h('span', { style: { display: 'flex', gap: '6px' } },
+                h(Action, {
+                  label: '换一换',
+                  busyLabel: '换一换…',
+                  busy,
+                  onClick: () => { void reshuffle() },
+                  title: '从同一批候选里换一组，不重新生成',
+                }),
+                h(Action, {
+                  label: '想一想',
+                  busyLabel: '在想…',
+                  busy,
+                  onClick: () => { void rethink() },
+                  title: '重新生成候选（可能调用一次模型）',
+                }),
+              )
               : null,
           ),
           rows.map((item, i) => h(Row, {

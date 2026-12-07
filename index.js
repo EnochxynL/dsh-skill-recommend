@@ -14,7 +14,7 @@
  * user browses the pool, and only the selection cursor moves.
  */
 
-import { buildMenu, createLlm, createRules, familyOf } from './semantic.js'
+import { buildMenu, createLlm, createRules, familyOf, humanizeTitle } from './semantic.js'
 
 /** Global carrying the boot-time catalogue. */
 const GLOBAL_KEY = '__SKILL_SUGGEST_CATALOG__'
@@ -28,8 +28,8 @@ const RECOMMEND_ROUTE = '/skill-suggest/recommend'
 /** Plain-handler dispatch probe. */
 const PING_ROUTE = '/skill-suggest/ping'
 
-/** How long a built pool is reused. */
-const POOL_TTL_MS = 30 * 60 * 1000
+/** How long a built pool is reused before the daily automatic refresh. */
+const POOL_TTL_MS = 24 * 60 * 60 * 1000
 
 /** How long a failed pool build is remembered, so polling cannot retry-storm. */
 const FAILURE_TTL_MS = 60 * 1000
@@ -154,10 +154,45 @@ function catalogueReady() {
   return catalogue.skills.length >= GLOBAL_FLOOR_FOR_GENERATION
 }
 
-/** Identity of the current catalogue, so a changed catalogue invalidates the pool. */
-function catalogueSignature() {
-  if (catalogue === undefined) return 'none'
-  return catalogue.origin + ':' + String(catalogue.visible)
+/**
+ * Identity of the workspace-independent part of the catalogue.
+ *
+ * The signature must be built from the skill names, not their count: two
+ * workspaces that happen to share a count would otherwise share a pool built
+ * from entirely different skills. Project-scoped skills are excluded, because
+ * they change with the workspace and would force a rebuild on every switch —
+ * they are merged at selection time instead.
+ *
+ * @returns a stable signature for the baseline skill set.
+ */
+function baselineSkills() {
+  if (catalogue === undefined) return []
+  return catalogue.skills.filter((skill) => !String(skill.source || '').startsWith('project'))
+}
+
+/** Project-scoped skills of the current catalogue. */
+function overlaySkills() {
+  if (catalogue === undefined) return []
+  return catalogue.skills.filter((skill) => String(skill.source || '').startsWith('project'))
+}
+
+/**
+ * Signature of the baseline set.
+ * @param baseline - baseline skills.
+ * @returns a stable string, order-independent.
+ */
+function signatureOf(baseline) {
+  const names = baseline.map((skill) => skill.name).sort()
+  let hash = 2166136261
+  for (const name of names) {
+    for (let i = 0; i < name.length; i += 1) {
+      hash ^= name.charCodeAt(i)
+      hash = Math.imul(hash, 16777619)
+    }
+    hash ^= 44
+    hash = Math.imul(hash, 16777619)
+  }
+  return String(names.length) + ':' + (hash >>> 0).toString(36)
 }
 
 /** Pick the provider/model for auxiliary calls. */
@@ -240,8 +275,9 @@ async function buildPool(ctx, options) {
   const needsModel = options.polish === 'llm' || options.judge === 'llm'
   const selection = needsModel ? await resolveModel(ctx) : { provider: '', model: '' }
 
-  const clusters = polisher.cluster(catalogue.skills)
-  const menu = buildMenu(catalogue.skills, clusters, MENU_PER_FAMILY, MENU_MAX_LINES)
+  const clusters = polisher.cluster(baselineSkills())
+  const baseline = baselineSkills()
+  const menu = buildMenu(baseline, clusters, MENU_PER_FAMILY, MENU_MAX_LINES)
   const candidates = await polisher.polish(ctx, selection, menu)
   const judgments = await judge.judge(ctx, selection, candidates)
 
@@ -270,7 +306,7 @@ async function buildPool(ctx, options) {
 
   return {
     at: Date.now(),
-    signature: catalogueSignature(),
+    signature: signatureOf(baseline),
     backend: { polish: polisher.name, judge: judge.name },
     model: needsModel ? selection.provider + '/' + selection.model : null,
     catalogued: catalogue.visible,
@@ -282,7 +318,7 @@ async function buildPool(ctx, options) {
 function kickPool(ctx, options) {
   if (!catalogueReady()) return
   if (poolBuilding) return
-  const signature = catalogueSignature()
+  const signature = signatureOf(baselineSkills())
   if (pool !== undefined && pool.signature === signature && Date.now() - pool.at < POOL_TTL_MS) return
   if (poolFailure !== undefined && Date.now() - poolFailure.at < FAILURE_TTL_MS) return
 
@@ -308,11 +344,47 @@ function kickPool(ctx, options) {
  * @param shuffle - whether the caller asked for a different slice.
  * @returns chosen rows, or a silent result.
  */
+/**
+ * Candidate rows for the project-scoped skills of the current workspace.
+ *
+ * These are deliberately built with the rule backend even when the global pool
+ * uses a model: the overlay changes on every workspace switch, and paying a
+ * model call per switch would make the pool split pointless. The overlay is
+ * usually one or two skills.
+ *
+ * @returns overlay candidate rows with intrinsic scores.
+ */
+function overlayCandidates() {
+  const skills = overlaySkills()
+  if (skills.length === 0) return []
+  const rules = createRules()
+  const clusters = rules.cluster(skills)
+  const menu = buildMenu(skills, clusters, MENU_PER_FAMILY, MENU_MAX_LINES)
+  const rows = []
+  for (const skill of menu) {
+    const text = skill.whenToUse || skill.description || ''
+    rows.push({
+      title: humanizeTitle(text, 44) || skill.name,
+      skills: [skill.name],
+      needs: '',
+      cluster: familyOf(skill.name),
+      type: 'opportunity',
+      score: 58,
+      verdict: 'maybe',
+      reason: '工作区专属，规则评分',
+    })
+  }
+  return rows
+}
+
 function selectFromPool(built, session, shuffle) {
   const now = Date.now()
   const shown = recentlyShown()
 
-  const eligible = built.scored
+  // Workspace overlay: cheap, so a workspace switch never rebuilds the pool.
+  const pool = built.scored.concat(overlayCandidates())
+
+  const eligible = pool
     .map((candidate) => {
       let effective = candidate.score
       if (candidate.skills.some((name) => shown.has(name))) effective -= NOVELTY_PENALTY
@@ -327,7 +399,9 @@ function selectFromPool(built, session, shuffle) {
 
   const window = eligible.slice(0, POOL_WINDOW)
   const size = window.length
-  if (shuffle) session.offset = (session.offset + 1) % size
+  // A caller-supplied cursor wins, so a retried request cannot advance twice.
+  if (typeof session.cursor === 'number') session.offset = session.cursor
+  else if (shuffle) session.offset = (session.offset + 1) % size
   const offset = session.offset % size
   const rotated = window.slice(offset).concat(window.slice(0, offset))
 
@@ -382,8 +456,13 @@ function toPayload(built, session, shuffle) {
 function sessionState(key) {
   let state = sessions.get(key)
   if (state === undefined) {
-    state = { offset: 0 }
+    state = { offset: 0, cursor: undefined }
     sessions.set(key, state)
+    // Session ids are unbounded and never reused; keep the cursor table small.
+    if (sessions.size > 500) {
+      const oldest = sessions.keys().next()
+      if (!oldest.done) sessions.delete(oldest.value)
+    }
   }
   return state
 }
@@ -458,14 +537,27 @@ export async function apply(ctx, config = {}) {
       const url = new URL(req.url ?? '/', 'http://x')
       const sessionKey = url.searchParams.get('session') || 'default'
       const shuffle = url.searchParams.get('shuffle') === '1'
+      // "Think again": drop the pool and rebuild. This is the only path that may
+      // spend a model call, so it is explicit rather than implicit.
+      const rebuild = url.searchParams.get('rebuild') === '1'
+      const cursorParam = url.searchParams.get('cursor')
 
-      if (poolFailure !== undefined && Date.now() - poolFailure.at < FAILURE_TTL_MS) {
+      const state = sessionState(sessionKey)
+      state.cursor = cursorParam !== null && cursorParam !== '' && !Number.isNaN(Number(cursorParam))
+        ? Math.max(0, Math.trunc(Number(cursorParam)))
+        : undefined
+
+      if (rebuild) {
+        pool = undefined
+        poolFailure = undefined
+      } else if (poolFailure !== undefined && Date.now() - poolFailure.at < FAILURE_TTL_MS) {
         json(res, { ready: false, terminal: true, error: poolFailure.message })
         return
       }
 
-      const fresh = pool !== undefined
-        && pool.signature === catalogueSignature()
+      const fresh = !rebuild
+        && pool !== undefined
+        && pool.signature === signatureOf(baselineSkills())
         && Date.now() - pool.at < POOL_TTL_MS
 
       if (!fresh) {
@@ -476,7 +568,7 @@ export async function apply(ctx, config = {}) {
         return
       }
 
-      json(res, toPayload(pool, sessionState(sessionKey), shuffle))
+      json(res, toPayload(pool, state, shuffle))
     },
   }))
 }
