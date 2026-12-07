@@ -16,30 +16,10 @@
 
 import { buildMenu, createLlm, createRules, familyOf, humanizeTitle } from './semantic.js'
 import { embedClusters } from './embedding.js'
-import z from '@deepseek-ai/schemastery'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { homedir } from 'node:os'
 
-/**
- * Editable configuration.
- *
- * Declaring this schema is what gives the plugin a settings form; without it
- * the row's config exists only as text in `cordis.patch.yml`. The defaults are
- * the no-model path, so opening the form and changing nothing keeps a plugin
- * that works without model balance.
- */
-export const Config = z.object({
-  polish: z.string().default('rules').description(
-    '生成候选的方式：rules（不调用模型）或 llm（每次建池调用一次）。',
-  ),
-  judge: z.string().default('rules').description(
-    '给候选打分的方式：rules（关键词信号）或 llm（独立的第二次调用）。',
-  ),
-  cluster: z.string().default('prefix').description(
-    '分族方式：prefix（名字第一个连字符之前）或 embed（本地句向量聚类）。',
-  ),
-  embedModel: z.string().default('Xenova/multilingual-e5-small').description(
-    'cluster 为 embed 时使用的 Hugging Face 模型，首次使用会下载。',
-  ),
-})
 
 
 /** Global carrying the boot-time catalogue. */
@@ -62,6 +42,9 @@ const FAILURE_TTL_MS = 60 * 1000
 
 /** Below this judged score nothing is worth showing. */
 const SILENCE_FLOOR = 40
+
+/** A task scoring under this on "could the skill do it" is dropped outright. */
+const CAPABILITY_FLOOR = 45
 
 /** Rows the card shows. */
 const FINAL_COUNT = 3
@@ -252,10 +235,15 @@ async function complete(ctx, selection, request) {
     system: request.system,
     messages: [{ role: 'user', content: [{ type: 'text', text: request.user }] }],
     temperature: request.temperature,
+    // Reasoning is the bulk of the output bill: measured on these prompts the
+    // polish call produced 4121 output tokens for ten short titles. Both
+    // auxiliary calls are simple transformations, so reasoning is turned off.
+    reasoningEffort: 'off',
   })
   for await (const chunk of stream) {
     if (chunk === undefined || chunk === null) continue
     if (chunk.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text
+    if (chunk.type === 'usage') console.log('[usage]', JSON.stringify(chunk.usage))
     if (chunk.type === 'finish') {
       const reason = chunk.reason
       if (reason && reason.kind === 'error') {
@@ -312,6 +300,23 @@ async function buildPool(ctx, options) {
   const clusters = embeddingFamilies ?? polisher.cluster(baseline)
   const menu = buildMenu(baseline, clusters, MENU_PER_FAMILY, MENU_MAX_LINES)
   const candidates = await polisher.polish(ctx, selection, menu)
+
+  // The judge must see what each skill actually does; without it, it can only
+  // judge whether a task sounds plausible, not whether the skill can do it.
+  const hints = new Map()
+  for (const skill of baseline) {
+    const raw = (skill.whenToUse || skill.description || '').replace(/\s+/g, ' ').trim()
+    hints.set(skill.name, raw.length > 160 ? raw.slice(0, 159) + '…' : raw)
+  }
+  for (const candidate of candidates) {
+    const own = {}
+    for (const name of candidate.skills) {
+      const hint = hints.get(name)
+      if (hint !== undefined) own[name] = hint
+    }
+    candidate.hints = own
+  }
+
   const judgments = await judge.judge(ctx, selection, candidates)
 
   const byIndex = new Map()
@@ -325,14 +330,19 @@ async function buildPool(ctx, options) {
     const executable = Number(judgment.executable) || 0
     const value = Number(judgment.value) || 0
     const fit = Number(judgment.fit) || 0
+    const capability = Number(judgment.capability ?? judgment.k) || 0
+    // A task the named skill cannot carry out is worth nothing however
+    // attractive it reads, so capability gates the row outright.
+    const usable = judgment.verdict !== 'reject' && capability >= CAPABILITY_FLOOR
     scored.push({
       title: String(candidate.title || ''),
       skills: Array.isArray(candidate.skills) ? candidate.skills : [],
       needs: String(candidate.needs || ''),
       cluster: String(candidate.cluster || familyOf(candidate.skills[0] || 'misc')),
       type: candidate.type === 'maintenance' ? 'maintenance' : 'opportunity',
-      score: Math.round(executable * 0.4 + value * 0.3 + fit * 0.3),
-      verdict: String(judgment.verdict || 'maybe'),
+      capability,
+      score: Math.round(executable * 0.3 + value * 0.2 + fit * 0.25 + capability * 0.25),
+      verdict: usable ? String(judgment.verdict || 'maybe') : 'reject',
       reason: String(judgment.reason || ''),
     })
   }
@@ -347,6 +357,54 @@ async function buildPool(ctx, options) {
   }
 }
 
+/** Directory holding the on-disk pool cache. */
+function poolCacheDir() {
+  const home = process.env.DSH_HOME || join(homedir(), '.dsh')
+  return join(home, 'cache', 'skill-suggest')
+}
+
+/** One cache file per catalogue signature. */
+function poolCacheFile(signature) {
+  // ':' is not a legal character in a Windows file name: it opens an alternate
+  // data stream, which writes JSON into a hidden stream of a zero-byte file.
+  return join(poolCacheDir(), 'pool-' + signature.replace(/[^a-zA-Z0-9._-]/g, '_') + '.json')
+}
+
+/**
+ * Restore a pool built by an earlier process.
+ *
+ * Without this every DSH restart costs a full build — two model calls plus the
+ * embedding pass — at exactly the moment the user opens a blank chat.
+ *
+ * @returns nothing; sets `pool` when a valid cache exists.
+ */
+async function hydratePool() {
+  if (pool !== undefined) return
+  if (!catalogueReady()) return
+  const signature = signatureOf(baselineSkills())
+  try {
+    const raw = await readFile(poolCacheFile(signature), 'utf8')
+    const saved = JSON.parse(raw)
+    if (!saved || saved.signature !== signature) return
+    if (!(Date.now() - Number(saved.at) < POOL_TTL_MS)) return
+    if (!Array.isArray(saved.scored) || saved.scored.length === 0) return
+    pool = saved
+    console.log('[skill-suggest] pool restored from cache:', String(saved.scored.length), 'candidates')
+  } catch {
+    // No usable cache: the build path handles it.
+  }
+}
+
+/** Write the pool so the next process can restore it. */
+async function persistPool(built) {
+  try {
+    await mkdir(poolCacheDir(), { recursive: true })
+    await writeFile(poolCacheFile(built.signature), JSON.stringify(built), 'utf8')
+  } catch (error) {
+    console.log('[skill-suggest] pool cache write failed:', String(error && error.message ? error.message : error))
+  }
+}
+
 /** Start a pool build unless one is already running. */
 function kickPool(ctx, options) {
   if (!catalogueReady()) return
@@ -357,7 +415,7 @@ function kickPool(ctx, options) {
 
   poolBuilding = true
   void buildPool(ctx, options)
-    .then((built) => { pool = built; poolFailure = undefined })
+    .then((built) => { pool = built; poolFailure = undefined; return persistPool(built) })
     .catch((error) => {
       const message = String(error && error.message ? error.message : error)
       console.log('[skill-suggest] pool build failed:', message)
@@ -426,6 +484,7 @@ function selectFromPool(built, session, shuffle) {
       return { ...candidate, effective }
     })
     .filter((candidate) => candidate.verdict !== 'reject' && candidate.effective >= SILENCE_FLOOR)
+    .filter((candidate) => (candidate.capability ?? 100) >= CAPABILITY_FLOOR)
     .sort((a, b) => b.effective - a.effective || a.title.localeCompare(b.title))
 
   if (eligible.length === 0) return { rows: [], silent: true }
@@ -533,7 +592,10 @@ export async function apply(ctx, config = {}) {
     if (agent === undefined) return
     const read = () => {
       void readAgentView(ctx, agent, payload.signal)
-        .then(() => {
+        .then(async () => {
+          // A pool built by an earlier process costs nothing to reuse; only an
+          // empty or stale cache falls through to a build.
+          await hydratePool()
           // Warm the pool while the user is still on the blank page.
           kickPool(ctx, options)
         })
@@ -569,7 +631,7 @@ export async function apply(ctx, config = {}) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: RECOMMEND_ROUTE,
-    handler: (req, res) => {
+    handler: async (req, res) => {
       if (req.method !== 'GET') { res.writeHead(405); res.end(); return }
       const url = new URL(req.url ?? '/', 'http://x')
       const sessionKey = url.searchParams.get('session') || 'default'
@@ -579,6 +641,7 @@ export async function apply(ctx, config = {}) {
       const rebuild = url.searchParams.get('rebuild') === '1'
       const cursorParam = url.searchParams.get('cursor')
 
+      await hydratePool()
       const state = sessionState(sessionKey)
       state.cursor = cursorParam !== null && cursorParam !== '' && !Number.isNaN(Number(cursorParam))
         ? Math.max(0, Math.trunc(Number(cursorParam)))
@@ -609,3 +672,4 @@ export async function apply(ctx, config = {}) {
     },
   }))
 }
+

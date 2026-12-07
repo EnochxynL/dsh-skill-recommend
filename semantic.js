@@ -164,7 +164,9 @@ export function createRules() {
         value = Math.max(0, Math.min(100, value))
         const score = Math.round(executable * 0.4 + value * 0.3 + fit * 0.3)
         const verdict = score >= 55 ? 'recommend' : score >= 40 ? 'maybe' : 'reject'
-        return { index: index + 1, executable, value, fit, verdict, reason: '规则评分' }
+        // Rules cannot verify that a skill can do a task; a neutral value keeps the
+        // weighted score comparable without inventing confidence.
+        return { index: index + 1, executable, value, fit, capability: 60, verdict, reason: '规则评分' }
       })
     },
   }
@@ -212,7 +214,11 @@ function buildGeneratePrompt(menu) {
 /** Ask the judge to score the candidates. */
 function buildJudgePrompt(candidates) {
   const lines = candidates.map((c, i) => {
-    return [String(i + 1) + '. ' + c.title, '   skills: ' + (c.skills || []).join(', '), '   needs: ' + c.needs].join('\n')
+    const detail = (c.skills || []).map((name) => {
+      const hint = c.hints && c.hints[name] ? c.hints[name] : ''
+      return name + (hint ? ' — ' + hint : '')
+    }).join('; ')
+    return [String(i + 1) + '. ' + c.title, '   skill: ' + detail, '   needs: ' + c.needs].join('\n')
   })
   return [
     'A recommender proposed these tasks for a user. You do not know:',
@@ -224,12 +230,17 @@ function buildJudgePrompt(candidates) {
     '',
     lines.join('\n'),
     '',
-    'Score each task 0-100 on e (can start today without hunting), v (real payoff) and',
-    'f (would someone want this as their first action today).',
-    'd is "r" (show), "m" (maybe) or "x" (reject: vague, redundant, or needs something unlikely).',
+    'Score each task 0-100 on:',
+    'e — could the user start today without hunting for prerequisites,',
+    'v — real payoff versus busywork,',
+    'f — would someone want this as their first action today,',
+    'k — could the named skill actually carry out this task at all. A task that merely',
+    '    echoes a word from the skill description scores low on k.',
+    'd is "r" (show), "m" (maybe) or "x" (reject). Reject when k is low: a plausible task',
+    'that the skill cannot perform is worse than no suggestion.',
     '',
     'Reply with compact JSON only:',
-    '{"j":[{"i":1,"e":0,"v":0,"f":0,"d":"m"}]}',
+    '{"j":[{"i":1,"e":0,"v":0,"f":0,"k":0,"d":"m"}]}',
   ].join('\n')
 }
 
@@ -296,6 +307,7 @@ export function createLlm(deps) {
         executable: Number(row.e ?? row.executable) || 0,
         value: Number(row.v ?? row.value) || 0,
         fit: Number(row.f ?? row.fit) || 0,
+        capability: Number(row.k ?? row.capability) || 0,
         verdict: VERDICT[row.d] || String(row.verdict || 'maybe'),
         reason: String(row.reason || ''),
       })).filter((row) => Number.isFinite(row.index))
