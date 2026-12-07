@@ -1,15 +1,16 @@
-// v0.1.0 preview: a full-width recommendation strip above the composer.
+// v0.1.1: hero-only recommendation card.
 //
-// Slot choice (verified by experiment on a web profile, blank home):
-//   conversation.composer.dock  → absent until a Session exists ("below the composer").
-//   conversation.hero.frame     → does not render on the blank home at all.
-//   conversation.input.dock     → present, full width, directly above the composer card.
-//                                 Chosen: it allocates space, needs no overlay positioning.
+// Slot: conversation.input.dock — the only full-width slot that renders on the
+// blank home (composer.dock needs an existing Session, hero.frame does not
+// render there). It sits directly above the composer card.
 //
-// Data: `/skill-suggest/skills` is the live catalogue (a plain host route).
-// The boot payload also carries a copy as `globalThis.__SKILL_SUGGEST_CATALOG__`;
-// the fetch wins because it is re-read whenever the Session changes, which is
-// what makes the agent-scoped catalogue show up after a Session starts.
+// Lifecycle: this card exists to help write the FIRST prompt. It renders only
+// while the Session is blank and the user has not submitted yet, and unmounts
+// once that is no longer true, so it never competes with a running
+// conversation. One read per blank Session; a new blank Session reads again.
+//
+// Width: the dock row spans the window, so the card is centred at the
+// composer's own max width instead of stretching to the edges.
 window.__ModuleLoader__.load({
   id: '@local/dsh-skill-suggest',
   factory(require) {
@@ -24,6 +25,15 @@ window.__ModuleLoader__.load({
       if (typeof text !== 'string' || text.length === 0) return ''
       const cut = text.split(/[。.!?！？\n]/)[0] || text
       return cut.length > limit ? cut.slice(0, limit - 1) + '…' : cut
+    }
+
+    /** Whether this card still has a job: a blank Session with no prompt sent. */
+    function shouldShow(session) {
+      if (!session || typeof session !== 'object') return false
+      if (session.blank !== true) return false
+      if (session.promptAttempted === true) return false
+      if (session.running === true) return false
+      return true
     }
 
     function Row({ item, index, hovered, setHovered, onPick }) {
@@ -65,46 +75,34 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function SuggestStrip(props) {
+    function SuggestCard(props) {
       const actions = props && props.inputActions
+      const session = props && props.session
+      const visible = shouldShow(session)
       const sessionId = props && props.sessionId
+
       const [hovered, setHovered] = React.useState(null)
-      const [state, setState] = React.useState({ status: 'loading', data: null })
+      const [data, setData] = React.useState(null)
 
       React.useEffect(() => {
+        if (!visible) return undefined
         let cancelled = false
-        const boot = globalThis.__SKILL_SUGGEST_CATALOG__
-        if (boot && Array.isArray(boot.skills)) {
-          setState({ status: 'ready', data: boot })
-        }
         void (async () => {
           try {
             const res = await fetch(ROUTE, { headers: { accept: 'application/json' } })
-            if (!res.ok) throw new Error('HTTP ' + String(res.status))
-            const data = await res.json()
-            if (!cancelled && Array.isArray(data.skills)) setState({ status: 'ready', data })
+            if (!res.ok) return
+            const body = await res.json()
+            if (!cancelled && Array.isArray(body.skills)) setData(body)
           } catch (error) {
-            if (!cancelled) {
-              setState((prev) => prev.status === 'ready' ? prev : { status: 'error', data: null })
-            }
+            // A failed read simply leaves the card out; it must never block the composer.
           }
         })()
         return () => { cancelled = true }
-      }, [sessionId])
+      }, [visible, sessionId])
 
-      const data = state.data
-
-      if (data === null) {
-        if (state.status === 'loading') return null
-        return h('div', {
-          style: {
-            padding: '6px 10px', marginBottom: '6px', fontSize: '12px',
-            color: 'var(--dsw-alias-text-secondary, inherit)',
-            border: '1px dashed var(--dsw-alias-border-subtle, rgba(127,127,127,0.3))',
-            borderRadius: '10px',
-          },
-        }, 'skill-suggest: 未能读取 skill 目录')
-      }
+      // Unmount the whole thing once the conversation starts.
+      if (!visible) return null
+      if (data === null || data.skills.length === 0) return null
 
       const rows = data.skills.slice(0, MAX_ROWS)
       const pick = (item) => {
@@ -115,25 +113,37 @@ window.__ModuleLoader__.load({
 
       return h('div', {
         style: {
-          border: '1px solid var(--dsw-alias-border-subtle, rgba(127,127,127,0.22))',
-          borderRadius: '12px',
-          padding: '6px',
-          marginBottom: '6px',
-          background: 'var(--dsw-alias-bg-primary, transparent)',
+          width: '100%',
+          maxWidth: 'var(--dsh-composer-card-max-width, 720px)',
+          margin: '0 auto 6px',
+          boxSizing: 'border-box',
         },
       },
         h('div', {
           style: {
-            fontSize: '11px', padding: '2px 10px 4px',
-            color: 'var(--dsw-alias-text-secondary, inherit)', opacity: 0.8,
+            border: '1px solid var(--dsw-alias-border-subtle, rgba(127,127,127,0.22))',
+            borderRadius: '12px',
+            padding: '6px',
+            background: 'var(--dsw-alias-bg-primary, transparent)',
           },
-        }, '今天可以做 · ' + String(data.visible) + '/' + String(data.total) + ' 可见 · ' + String(data.origin || '?')
-          + (data.complete ? '' : ' · 发现不完整')),
-        rows.map((item, i) => h(Row, {
-          key: item.name, item, index: i, hovered,
-          setHovered: (value) => setHovered(value),
-          onPick: pick,
-        })),
+        },
+          h('div', {
+            style: {
+              fontSize: '11px',
+              padding: '2px 10px 4px',
+              color: 'var(--dsw-alias-text-secondary, inherit)',
+              opacity: 0.8,
+            },
+          }, '今天可以做 · ' + String(data.visible) + ' 个可用 skill'),
+          rows.map((item, i) => h(Row, {
+            key: item.name,
+            item,
+            index: i,
+            hovered,
+            setHovered: (value) => setHovered(value),
+            onPick: pick,
+          })),
+        ),
       )
     }
 
@@ -142,7 +152,7 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         ctx.slots.inject('conversation.input.dock', () => ctx.slots.register(
           { name: 'conversation.input.dock', id: 'ss-suggest', order: 50, label: 'Skill suggestions' },
-          SuggestStrip,
+          SuggestCard,
         ))
       },
     }
