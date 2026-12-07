@@ -6,23 +6,18 @@
 //   conversation.input.dock     → present, full width, directly above the composer card.
 //                                 Chosen: it allocates space, needs no overlay positioning.
 //
-// Data: the host publishes the model-visible skill catalogue as
-// `globalThis.__SKILL_SUGGEST_CATALOG__` through `webserver/index-inject`.
-// Candidate generation and ranking are not wired yet, so this lists the first
-// few skills directly to prove the registry path end to end.
+// Data: `/skill-suggest/skills` is the live catalogue (a plain host route).
+// The boot payload also carries a copy as `globalThis.__SKILL_SUGGEST_CATALOG__`;
+// the fetch wins because it is re-read whenever the Session changes, which is
+// what makes the agent-scoped catalogue show up after a Session starts.
 window.__ModuleLoader__.load({
   id: '@local/dsh-skill-suggest',
   factory(require) {
-    const React = require('react');
-    const h = React.createElement;
+    const React = require('react')
+    const h = React.createElement
 
+    const ROUTE = '/skill-suggest/skills'
     const MAX_ROWS = 3
-
-    function readCatalogue() {
-      const c = globalThis.__SKILL_SUGGEST_CATALOG__
-      if (!c || !Array.isArray(c.skills)) return null
-      return c
-    }
 
     /** First sentence of a description, trimmed for a one-line row. */
     function summarize(text, limit) {
@@ -72,15 +67,38 @@ window.__ModuleLoader__.load({
 
     function SuggestStrip(props) {
       const actions = props && props.inputActions
+      const sessionId = props && props.sessionId
       const [hovered, setHovered] = React.useState(null)
-      const catalogue = readCatalogue()
+      const [state, setState] = React.useState({ status: 'loading', data: null })
 
-      if (!catalogue) {
+      React.useEffect(() => {
+        let cancelled = false
+        const boot = globalThis.__SKILL_SUGGEST_CATALOG__
+        if (boot && Array.isArray(boot.skills)) {
+          setState({ status: 'ready', data: boot })
+        }
+        void (async () => {
+          try {
+            const res = await fetch(ROUTE, { headers: { accept: 'application/json' } })
+            if (!res.ok) throw new Error('HTTP ' + String(res.status))
+            const data = await res.json()
+            if (!cancelled && Array.isArray(data.skills)) setState({ status: 'ready', data })
+          } catch (error) {
+            if (!cancelled) {
+              setState((prev) => prev.status === 'ready' ? prev : { status: 'error', data: null })
+            }
+          }
+        })()
+        return () => { cancelled = true }
+      }, [sessionId])
+
+      const data = state.data
+
+      if (data === null) {
+        if (state.status === 'loading') return null
         return h('div', {
           style: {
-            padding: '6px 10px',
-            marginBottom: '6px',
-            fontSize: '12px',
+            padding: '6px 10px', marginBottom: '6px', fontSize: '12px',
             color: 'var(--dsw-alias-text-secondary, inherit)',
             border: '1px dashed var(--dsw-alias-border-subtle, rgba(127,127,127,0.3))',
             borderRadius: '10px',
@@ -88,7 +106,7 @@ window.__ModuleLoader__.load({
         }, 'skill-suggest: 未能读取 skill 目录')
       }
 
-      const rows = catalogue.skills.slice(0, MAX_ROWS)
+      const rows = data.skills.slice(0, MAX_ROWS)
       const pick = (item) => {
         if (actions && typeof actions.setDraft === 'function') {
           actions.setDraft('用 ' + item.name + ' 这个 skill 帮我做一件事：')
@@ -106,13 +124,11 @@ window.__ModuleLoader__.load({
       },
         h('div', {
           style: {
-            fontSize: '11px',
-            padding: '2px 10px 4px',
-            color: 'var(--dsw-alias-text-secondary, inherit)',
-            opacity: 0.8,
+            fontSize: '11px', padding: '2px 10px 4px',
+            color: 'var(--dsw-alias-text-secondary, inherit)', opacity: 0.8,
           },
-        }, '今天可以做 · 共 ' + String(catalogue.visible) + '/' + String(catalogue.total) + ' 个可见 skill'
-          + (catalogue.complete ? '' : '（发现不完整）')),
+        }, '今天可以做 · ' + String(data.visible) + '/' + String(data.total) + ' 可见 · ' + String(data.origin || '?')
+          + (data.complete ? '' : ' · 发现不完整')),
         rows.map((item, i) => h(Row, {
           key: item.name, item, index: i, hovered,
           setHovered: (value) => setHovered(value),
