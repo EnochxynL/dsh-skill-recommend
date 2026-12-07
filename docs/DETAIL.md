@@ -148,3 +148,39 @@ config:
 
 池的 TTL 是 **24 小时**：每天首次打开自动重建一次，其余时间靠「换一换」在今天的候选里浏览。
 想提前刷新就点「想一想」。
+## 配置项（GUI 可编辑）
+
+插件声明了 `Config`，所以这几个开关出现在插件设置里，不再只能改 `cordis.patch.yml`：
+
+| 字段 | 取值 | 默认 | 含义 |
+|---|---|---|---|
+| `polish` | `rules` / `llm` | `llm` | 生成候选：规则模板，或每次建池一次模型调用 |
+| `judge` | `rules` / `llm` | `llm` | 打分：关键词信号，或独立的第二次调用 |
+| `cluster` | `prefix` / `embed` | `embed` | 分族：名字前缀，或本地句向量聚类 |
+| `embedModel` | 模型 ID | `Xenova/multilingual-e5-small` | `cluster: embed` 用的模型 |
+
+任一项改回 `rules` / `prefix` 即可在不消耗模型额度的情况下运行。
+
+## 本地嵌入分族（cluster: embed）
+
+- 依赖 `@huggingface/transformers`（Apache-2.0），`onnxruntime-node` 自带 win-x64 预编译，
+  **不需要编译工具链**
+- 模型 `Xenova/multilingual-e5-small` q8：118 MB、384 维、MIT
+- 实测：首次加载含下载 **79.9 s**；模型缓存后单次 10 条 **1.07 s**；202 条建池全程 **20.9 s**
+  （含两次 llm 调用）
+- 模型缓存在 `$DSH_HOME/cache/skill-suggest-models`
+- 用 **k-means** 而不是余弦阈值：实测不相关短文本相似度也在 0.79 左右、相关在 0.92+
+  （e5 有高基线），单一绝对阈值会把所有东西并成一簇。簇数取 `clamp(round(sqrt(n)), 4, 16)`
+- 加载或推理失败时**自动回退到前缀分族**，并在日志里说明原因
+
+### 安装注意
+
+`link:` 方式安装的插件**不会**安装它自己的依赖，需要在插件目录里跑一次 `pnpm install`。
+`onnxruntime-node` 与 `protobufjs` 有 postinstall 脚本，pnpm 默认拦截；本包已带
+`pnpm-workspace.yaml`：
+
+```yaml
+allowBuilds:
+  onnxruntime-node: true
+  protobufjs: true
+```

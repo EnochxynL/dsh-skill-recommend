@@ -13,6 +13,7 @@
     "files":  [
                   "index.js",
                   "semantic.js",
+                  "embedding.js",
                   "client.js",
                   "cordis.patch.yml",
                   "locale/*.json",
@@ -30,5 +31,9 @@
                                               "@deepseek-ai/dsh-client-ui-conversation"
                                           ]
                            }
-            }
+            },
+    "dependencies":  {
+                         "@huggingface/transformers":  "^4.3.2",
+                         "@deepseek-ai/schemastery":  "^3.19.0"
+                     }
 }

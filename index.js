@@ -15,6 +15,32 @@
  */
 
 import { buildMenu, createLlm, createRules, familyOf, humanizeTitle } from './semantic.js'
+import { embedClusters } from './embedding.js'
+import z from '@deepseek-ai/schemastery'
+
+/**
+ * Editable configuration.
+ *
+ * Declaring this schema is what gives the plugin a settings form; without it
+ * the row's config exists only as text in `cordis.patch.yml`. The defaults are
+ * the no-model path, so opening the form and changing nothing keeps a plugin
+ * that works without model balance.
+ */
+export const Config = z.object({
+  polish: z.string().default('rules').description(
+    '生成候选的方式：rules（不调用模型）或 llm（每次建池调用一次）。',
+  ),
+  judge: z.string().default('rules').description(
+    '给候选打分的方式：rules（关键词信号）或 llm（独立的第二次调用）。',
+  ),
+  cluster: z.string().default('prefix').description(
+    '分族方式：prefix（名字第一个连字符之前）或 embed（本地句向量聚类）。',
+  ),
+  embedModel: z.string().default('Xenova/multilingual-e5-small').description(
+    'cluster 为 embed 时使用的 Hugging Face 模型，首次使用会下载。',
+  ),
+})
+
 
 /** Global carrying the boot-time catalogue. */
 const GLOBAL_KEY = '__SKILL_SUGGEST_CATALOG__'
@@ -275,8 +301,15 @@ async function buildPool(ctx, options) {
   const needsModel = options.polish === 'llm' || options.judge === 'llm'
   const selection = needsModel ? await resolveModel(ctx) : { provider: '', model: '' }
 
-  const clusters = polisher.cluster(baselineSkills())
   const baseline = baselineSkills()
+
+  // Families come from embeddings when configured, otherwise from the prefix
+  // heuristic. A failed model load returns undefined and the prefix grouping
+  // takes over, so this choice never blocks a build.
+  const embeddingFamilies = options.cluster === 'embed'
+    ? await embedClusters(baseline, { model: options.embedModel })
+    : undefined
+  const clusters = embeddingFamilies ?? polisher.cluster(baseline)
   const menu = buildMenu(baseline, clusters, MENU_PER_FAMILY, MENU_MAX_LINES)
   const candidates = await polisher.polish(ctx, selection, menu)
   const judgments = await judge.judge(ctx, selection, candidates)
@@ -487,6 +520,10 @@ export async function apply(ctx, config = {}) {
   const options = {
     polish: config.polish === 'llm' ? 'llm' : 'rules',
     judge: config.judge === 'llm' ? 'llm' : 'rules',
+    cluster: config.cluster === 'embed' ? 'embed' : 'prefix',
+    embedModel: typeof config.embedModel === 'string' && config.embedModel.length > 0
+      ? config.embedModel
+      : 'Xenova/multilingual-e5-small',
   }
 
   await publishFrom(ctx, { cwd: process.cwd() }, 'global')

@@ -2,7 +2,15 @@
     - id: skill-suggest
       name: '@local/dsh-skill-suggest'
       config:
-        # Which semantic backend serves each phase: 'rules' needs no model,
-        # 'llm' is a constrained auxiliary call through ctx.llm.
-        polish: rules
-        judge: rules
+        # Which semantic backend serves each phase:
+        #   rules — no model, no network; titles come from the skill's own
+        #           description and are therefore as terse as that description.
+        #   llm   — one constrained auxiliary call per phase, on pool build only.
+        # Set either back to `rules` to run without model balance.
+        polish: llm
+        judge: llm
+        # How families are formed: `prefix` (name before the first dash) or
+        # `embed` (local sentence embeddings, falling back to prefix).
+        cluster: embed
+        # Model used by `cluster: embed`. Downloaded once on first use.
+        embedModel: Xenova/multilingual-e5-small
