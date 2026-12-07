@@ -94,8 +94,10 @@ window.__ModuleLoader__.load({
               setState({ phase: 'ready', data: body })
               return
             }
-            if (body && body.reason === 'catalogue empty') {
-              setState({ phase: 'empty', data: null })
+            // A terminal failure must stop the poll loop: retrying a 402 or a
+            // malformed answer every three seconds helps nobody.
+            if (body && body.terminal === true) {
+              setState({ phase: 'failed', data: null })
               return
             }
             setState({ phase: 'pending', data: null })
@@ -113,7 +115,7 @@ window.__ModuleLoader__.load({
       }, [visible, sessionId])
 
       if (!visible) return null
-      if (state.phase === 'empty' || state.phase === 'timeout') return null
+      if (state.phase === 'empty' || state.phase === 'timeout' || state.phase === 'failed') return null
 
       const rows = state.phase === 'ready' && state.data
         ? (state.data.silent ? [] : state.data.recommendations.slice(0, 3))

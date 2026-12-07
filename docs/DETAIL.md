@@ -61,3 +61,15 @@ dock 行是全宽的，卡片用 `max-width: var(--dsh-composer-card-max-width, 
 - `GET /skill-suggest/skills` — 当前目录（agent 视角）
 - `GET /skill-suggest/recommend?session=<id>` — 推荐；`202` 表示生成中
 - `GET /skill-suggest/ping` — 路由连通性探针
+
+## 失败处理
+
+模型调用失败（余额不足、配额、无有效候选）时：
+
+- `finish` 分片若带 `{"kind":"error",...}` 就视为失败，**不会**被当成「空回答」
+- 失败结果缓存 60 秒并标记 `terminal`，避免客户端每 3 秒重试造成调用风暴
+- 客户端收到 `terminal` 立即停止轮询，卡片不渲染
+
+## 路线图
+
+见 [ROADMAP.md](ROADMAP.md)。

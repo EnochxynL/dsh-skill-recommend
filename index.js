@@ -33,6 +33,12 @@ const RESULT_TTL_MS = 10 * 60 * 1000
 /** Below this judged score nothing is worth showing. */
 const SILENCE_FLOOR = 40
 
+/** A global-layer catalogue at least this large is usable without an agent read. */
+const GLOBAL_FLOOR_FOR_GENERATION = 20
+
+/** How long a failed generation is remembered, so polling cannot retry-storm. */
+const FAILURE_TTL_MS = 60 * 1000
+
 /** Maximum rows the card shows. */
 const FINAL_COUNT = 3
 
@@ -70,8 +76,12 @@ const inFlight = new Set()
  * @param sessionKey - Session identity.
  */
 function kick(ctx, sessionKey) {
+  if (!catalogueReady()) return
   const cached = results.get(sessionKey)
-  if (cached !== undefined && Date.now() - cached.at < RESULT_TTL_MS) return
+  if (cached !== undefined) {
+    const ttl = cached.payload.error ? FAILURE_TTL_MS : RESULT_TTL_MS
+    if (Date.now() - cached.at < ttl) return
+  }
   if (inFlight.has(sessionKey)) return
   inFlight.add(sessionKey)
   void generate(ctx, sessionKey)
@@ -144,6 +154,7 @@ async function resolveModel(ctx) {
 /** Collect one streamed completion into text. */
 async function complete(ctx, selection, request, signal) {
   let text = ''
+  let failure = null
   const stream = ctx.llm.stream({
     provider: selection.provider,
     model: selection.model,
@@ -153,8 +164,19 @@ async function complete(ctx, selection, request, signal) {
     signal,
   })
   for await (const chunk of stream) {
-    if (chunk && chunk.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text
+    if (chunk === undefined || chunk === null) continue
+    if (chunk.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text
+    if (chunk.type === 'finish') {
+      const reason = chunk.reason
+      if (reason && reason.kind === 'error') {
+        const info = reason.failure || {}
+        failure = (info.message || 'model call failed') + (info.code ? ' [' + info.code + ']' : '')
+      }
+    }
   }
+  // A stream that ends in an error finish yields no text; without this the
+  // failure looks like an empty answer and gets retried forever.
+  if (failure !== null) throw new Error(failure)
   return text
 }
 
@@ -354,55 +376,91 @@ function selectRows(candidates, judgments) {
   return { rows: chosen.slice(0, FINAL_COUNT), silent: false, considered: scored.length, diagnostics }
 }
 
+/**
+ * Whether the catalogue is rich enough to generate from.
+ *
+ * The boot-time read sees only the global layer, which in a profile that mounts
+ * `skill-filesystem` per agent preset holds as little as one bundled skill. A
+ * generation started from that produces tasks for a catalogue the user does not
+ * actually have, so it waits for the agent-scoped read instead — unless the
+ * global layer is already substantial, which happens in profiles whose user
+ * roots carry the real set.
+ *
+ * @returns true when generation may run.
+ */
+function catalogueReady() {
+  if (catalogue === undefined || !Array.isArray(catalogue.skills)) return false
+  if (catalogue.skills.length === 0) return false
+  if (catalogue.origin === 'agent') return true
+  return catalogue.skills.length >= GLOBAL_FLOOR_FOR_GENERATION
+}
+
 /** Run the whole pipeline for one Session, caching the outcome. */
 async function generate(ctx, sessionKey) {
   const cached = results.get(sessionKey)
-  if (cached !== undefined && Date.now() - cached.at < RESULT_TTL_MS) return cached.payload
-
-  if (catalogue === undefined || catalogue.skills.length === 0) {
-    return { ready: false, reason: 'catalogue empty' }
+  if (cached !== undefined) {
+    // Failures are cached too, briefly: an un-cached failure makes every poll
+    // start another pair of model calls.
+    const ttl = cached.payload.error ? FAILURE_TTL_MS : RESULT_TTL_MS
+    if (Date.now() - cached.at < ttl) return cached.payload
   }
 
-  const selection = await resolveModel(ctx)
-  const skills = buildMenu(catalogue.skills, 6, 90)
-
-  const generated = await complete(ctx, selection, {
-    system: GENERATE_SYSTEM,
-    user: buildGeneratePrompt(skills),
-    temperature: 0.7,
-  }, undefined)
-  const parsed = parseJson(generated, '{', '}')
-  const candidates = parsed && Array.isArray(parsed.candidates) ? parsed.candidates.slice(0, 40) : []
-  if (candidates.length === 0) return { ready: false, reason: 'no candidates returned' }
-
-  const judged = await complete(ctx, selection, {
-    system: JUDGE_SYSTEM,
-    user: buildJudgePrompt(candidates),
-    temperature: 0.2,
-  }, undefined)
-  const judgmentDoc = parseJson(judged, '{', '}')
-  const judgments = judgmentDoc && Array.isArray(judgmentDoc.judgments) ? judgmentDoc.judgments : []
-
-  const outcome = selectRows(candidates, judgments)
-  const payload = {
-    ready: true,
-    model: selection.provider + '/' + selection.model,
-    catalogued: catalogue.visible,
-    considered: outcome.considered,
-    silent: outcome.silent,
-    diagnostics: outcome.diagnostics,
-    recommendations: outcome.rows.map((row) => ({
-      title: row.title,
-      skill: row.skills[0] || '',
-      skills: row.skills,
-      needs: row.needs,
-      score: row.score,
-      reason: row.reason,
-      prompt: '用 ' + (row.skills[0] || '这个 skill') + ' 帮我做一件事：' + row.title,
-    })),
+  if (!catalogueReady()) {
+    return { ready: false, reason: 'catalogue not ready', pending: true }
   }
-  results.set(sessionKey, { at: Date.now(), payload })
-  return payload
+
+  try {
+    const selection = await resolveModel(ctx)
+    const skills = buildMenu(catalogue.skills, 6, 90)
+
+    const generated = await complete(ctx, selection, {
+      system: GENERATE_SYSTEM,
+      user: buildGeneratePrompt(skills),
+      temperature: 0.7,
+    }, undefined)
+    const parsed = parseJson(generated, '{', '}')
+    const candidates = parsed && Array.isArray(parsed.candidates) ? parsed.candidates.slice(0, 40) : []
+    if (candidates.length === 0) {
+      const payload = { ready: false, terminal: true, error: '模型没有返回可解析的候选任务' }
+      results.set(sessionKey, { at: Date.now(), payload })
+      return payload
+    }
+
+    const judged = await complete(ctx, selection, {
+      system: JUDGE_SYSTEM,
+      user: buildJudgePrompt(candidates),
+      temperature: 0.2,
+    }, undefined)
+    const judgmentDoc = parseJson(judged, '{', '}')
+    const judgments = judgmentDoc && Array.isArray(judgmentDoc.judgments) ? judgmentDoc.judgments : []
+
+    const outcome = selectRows(candidates, judgments)
+    const payload = {
+      ready: true,
+      model: selection.provider + '/' + selection.model,
+      catalogued: catalogue.visible,
+      considered: outcome.considered,
+      silent: outcome.silent,
+      diagnostics: outcome.diagnostics,
+      recommendations: outcome.rows.map((row) => ({
+        title: row.title,
+        skill: row.skills[0] || '',
+        skills: row.skills,
+        needs: row.needs,
+        score: row.score,
+        reason: row.reason,
+        prompt: '用 ' + (row.skills[0] || '这个 skill') + ' 帮我做一件事：' + row.title,
+      })),
+    }
+    results.set(sessionKey, { at: Date.now(), payload })
+    return payload
+  } catch (error) {
+    const message = String(error && error.message ? error.message : error)
+    console.log('[skill-suggest] generation failed:', message)
+    const payload = { ready: false, terminal: true, error: message }
+    results.set(sessionKey, { at: Date.now(), payload })
+    return payload
+  }
 }
 
 /** JSON response helper. */
@@ -466,12 +524,17 @@ export async function apply(ctx) {
       const url = new URL(req.url ?? '/', 'http://x')
       const sessionKey = url.searchParams.get('session') || 'default'
       const cached = results.get(sessionKey)
-      if (cached !== undefined && Date.now() - cached.at < RESULT_TTL_MS) {
-        json(res, cached.payload)
-        return
+      if (cached !== undefined) {
+        const ttl = cached.payload.error ? FAILURE_TTL_MS : RESULT_TTL_MS
+        if (Date.now() - cached.at < ttl) {
+          json(res, cached.payload)
+          return
+        }
       }
-      if (catalogue === undefined || catalogue.skills.length === 0) {
-        json(res, { ready: false, reason: 'catalogue empty' }, 200)
+      if (!catalogueReady()) {
+        // Not an error: the agent-scoped read has not landed yet. The client
+        // keeps polling and generation starts on a later request.
+        json(res, { ready: false, pending: true, reason: 'catalogue not ready' }, 202)
         return
       }
       // Never block the page on two model calls: start the work and let the
