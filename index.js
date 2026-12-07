@@ -4,16 +4,18 @@
  * Pipeline for one blank Session:
  *   1. read the agent-scoped skill catalogue (DSH owns discovery and policy),
  *   2. drop skills the model cannot invoke,
- *   3. ask the model for candidate tasks over that catalogue,
- *   4. score the candidates with a second, independent call,
- *   5. pick the final rows with deterministic rules (cluster cap, one
+ *   3. build a family-balanced menu,
+ *   4. let a semantic backend turn the menu into candidate tasks,
+ *   5. let a semantic backend score them,
+ *   6. pick the final rows with deterministic rules (cluster cap, one
  *      maintenance seat, task-level de-duplication, and permission to return
  *      nothing).
  *
- * Steps 3–5 exist because "what could I do today" is not answered well by
- * listing skills: the list is a capability menu, not a task. The judge is a
- * separate call on purpose — a generator is a poor judge of its own output.
+ * Steps 4–5 are swappable per phase: `rules` needs no model at all, `llm` is a
+ * constrained auxiliary call. See `docs/DESIGN-semantic-layer.md`.
  */
+
+import { buildMenu, createLlm, createRules, familyOf } from './semantic.js'
 
 /** Global carrying the boot-time catalogue. */
 const GLOBAL_KEY = '__SKILL_SUGGEST_CATALOG__'
@@ -30,17 +32,27 @@ const PING_ROUTE = '/skill-suggest/ping'
 /** How long a generated result is reused for the same Session. */
 const RESULT_TTL_MS = 10 * 60 * 1000
 
+/** How long a failed generation is remembered, so polling cannot retry-storm. */
+const FAILURE_TTL_MS = 60 * 1000
+
 /** Below this judged score nothing is worth showing. */
 const SILENCE_FLOOR = 40
+
+/** Maximum rows the card shows. */
+const FINAL_COUNT = 3
 
 /** A global-layer catalogue at least this large is usable without an agent read. */
 const GLOBAL_FLOOR_FOR_GENERATION = 20
 
-/** How long a failed generation is remembered, so polling cannot retry-storm. */
-const FAILURE_TTL_MS = 60 * 1000
+/** Menu shape: at most this many rows per family, and this many rows overall. */
+const MENU_PER_FAMILY = 6
+const MENU_MAX_LINES = 90
 
-/** Maximum rows the card shows. */
-const FINAL_COUNT = 3
+/** Round cooldown before the same cluster may lead again. */
+const CLUSTER_COOLDOWN_MS = 30 * 60 * 1000
+
+/** How many recent rounds count as "already shown" for novelty scoring. */
+const RECENT_ROUNDS = 3
 
 /** Services this plugin needs before it can activate. */
 export const inject = ['skills', 'webServer', 'workingDirectory', 'llm']
@@ -70,26 +82,11 @@ const results = new Map()
 /** Sessions whose generation is currently in flight. */
 const inFlight = new Set()
 
-/**
- * Start generation for a Session unless it is already cached or running.
- * @param ctx - plugin context.
- * @param sessionKey - Session identity.
- */
-function kick(ctx, sessionKey) {
-  if (!catalogueReady()) return
-  const cached = results.get(sessionKey)
-  if (cached !== undefined) {
-    const ttl = cached.payload.error ? FAILURE_TTL_MS : RESULT_TTL_MS
-    if (Date.now() - cached.at < ttl) return
-  }
-  if (inFlight.has(sessionKey)) return
-  inFlight.add(sessionKey)
-  void generate(ctx, sessionKey)
-    .catch((error) => {
-      console.log('[skill-suggest] generation failed:', String(error && error.message ? error.message : error))
-    })
-    .finally(() => { inFlight.delete(sessionKey) })
-}
+/** Skill names shown in recent rounds, for novelty scoring. */
+const recentRounds = []
+
+/** Cluster label → timestamp it last led a round. */
+const clusterLastUsed = new Map()
 
 /**
  * Read one view of the registry and adopt it as the catalogue.
@@ -131,7 +128,25 @@ async function readAgentView(ctx, agent, signal) {
 }
 
 /**
- * Pick the provider/model for the auxiliary calls: the deployment default when
+ * Whether the catalogue is rich enough to generate from.
+ *
+ * The boot-time read sees only the global layer, which in a profile that mounts
+ * `skill-filesystem` per agent preset holds as little as one bundled skill. A
+ * generation started from that produces tasks for a catalogue the user does not
+ * actually have, so it waits for the agent-scoped read instead — unless the
+ * global layer is already substantial.
+ *
+ * @returns true when generation may run.
+ */
+function catalogueReady() {
+  if (catalogue === undefined || !Array.isArray(catalogue.skills)) return false
+  if (catalogue.skills.length === 0) return false
+  if (catalogue.origin === 'agent') return true
+  return catalogue.skills.length >= GLOBAL_FLOOR_FOR_GENERATION
+}
+
+/**
+ * Pick the provider/model for auxiliary calls: the deployment default when
  * available, otherwise the first registered provider and its first model.
  */
 async function resolveModel(ctx) {
@@ -151,8 +166,17 @@ async function resolveModel(ctx) {
   return { provider, model: models[0].id }
 }
 
-/** Collect one streamed completion into text. */
-async function complete(ctx, selection, request, signal) {
+/**
+ * Stream one completion and collect its text.
+ * An `error` finish carries no text, so it is raised rather than silently
+ * returned as an empty answer.
+ *
+ * @param ctx - plugin context owning `llm`.
+ * @param selection - provider/model pair.
+ * @param request - system, user, temperature.
+ * @returns the assembled text.
+ */
+async function complete(ctx, selection, request) {
   let text = ''
   let failure = null
   const stream = ctx.llm.stream({
@@ -161,7 +185,6 @@ async function complete(ctx, selection, request, signal) {
     system: request.system,
     messages: [{ role: 'user', content: [{ type: 'text', text: request.user }] }],
     temperature: request.temperature,
-    signal,
   })
   for await (const chunk of stream) {
     if (chunk === undefined || chunk === null) continue
@@ -174,139 +197,31 @@ async function complete(ctx, selection, request, signal) {
       }
     }
   }
-  // A stream that ends in an error finish yields no text; without this the
-  // failure looks like an empty answer and gets retried forever.
   if (failure !== null) throw new Error(failure)
   return text
 }
 
-/** Extract the first JSON object or array from a model reply. */
-function parseJson(text, open, close) {
-  if (typeof text !== 'string') return null
-  const start = text.indexOf(open)
-  const end = text.lastIndexOf(close)
-  if (start < 0 || end <= start) return null
-  try {
-    return JSON.parse(text.slice(start, end + 1))
-  } catch {
-    return null
-  }
+/** Remember what was shown, so the next round can prefer something new. */
+function recordRound(rows) {
+  recentRounds.push(new Set(rows.flatMap((row) => row.skills)))
+  while (recentRounds.length > RECENT_ROUNDS) recentRounds.shift()
+  const now = Date.now()
+  for (const row of rows) clusterLastUsed.set(row.cluster, now)
 }
 
-/** One compact menu line per skill: the routing signal, shortened. */
-function menuLine(skill) {
-  const text = (skill.whenToUse || skill.description || '').replace(/\s+/g, ' ').trim()
-  const cut = text.length > 140 ? text.slice(0, 139) + '…' : text
-  return '- ' + skill.name + ': ' + cut
-}
-
-/** Skill family: the first dash-separated token of the name. */
-function familyOf(name) {
-  const dash = name.indexOf('-')
-  return dash > 0 ? name.slice(0, dash) : name
+/** Skill names shown recently. */
+function recentlyShown() {
+  const set = new Set()
+  for (const round of recentRounds) for (const name of round) set.add(name)
+  return set
 }
 
 /**
- * Build a family-balanced menu.
- *
- * A catalogue can be wildly lopsided — a MATLAB-heavy install is ~95% one
- * family — and a menu that mirrors that ratio makes the model and the judge
- * propose almost nothing else. Sampling round-robin across families keeps every
- * capability visible without listing two hundred near-identical entries.
- *
- * @param skills - catalogue rows.
- * @param perFamily - upper bound taken from any one family.
- * @param maxLines - upper bound for the whole menu.
- * @returns balanced menu rows, in family round-robin order.
+ * Deterministic selection: de-duplicate, cap clusters, keep one maintenance seat.
+ * @param candidates - proposed tasks.
+ * @param judgments - scores keyed by 1-based candidate index.
+ * @returns chosen rows plus diagnostics.
  */
-function buildMenu(skills, perFamily, maxLines) {
-  const families = new Map()
-  for (const skill of skills) {
-    const family = familyOf(skill.name)
-    if (!families.has(family)) families.set(family, [])
-    families.get(family).push(skill)
-  }
-  const queues = [...families.values()]
-  const taken = new Map()
-  const menu = []
-  let progress = true
-  while (menu.length < maxLines && progress) {
-    progress = false
-    for (let i = 0; i < queues.length && menu.length < maxLines; i += 1) {
-      const queue = queues[i]
-      const used = taken.get(i) ?? 0
-      if (used >= perFamily || queue.length === 0) continue
-      menu.push(queue.shift())
-      taken.set(i, used + 1)
-      progress = true
-    }
-  }
-  return menu
-}
-
-
-const GENERATE_SYSTEM = [
-  'You propose concrete tasks a user could start today using only the skills listed.',
-  'Return JSON only, no prose and no code fences.',
-].join(' ')
-
-const JUDGE_SYSTEM = [
-  'You rank proposed tasks for a user who just opened a blank chat.',
-  'You did not write them and you have no stake in them.',
-  'Return JSON only, no prose and no code fences.',
-].join(' ')
-
-/** Ask for candidate tasks over the catalogue. */
-function buildGeneratePrompt(skills) {
-  return [
-    'The user has these skills available:',
-    '',
-    skills.map(menuLine).join('\n'),
-    '',
-    'Propose 14 to 18 candidate tasks. Each must be something this user could actually start right now',
-    'with what they plausibly already have. Rules:',
-    '- Prefer tasks whose prerequisites are a sentence, not a file the user may not own.',
-    '- Spread candidates across different skill families. Do not return more than three tasks from any',
-    '  one family; a list dominated by one toolchain is not useful to the user.',
-    '- 2 to 4 of them may be maintenance work (cleanup, configuration, consolidating overlapping skills).',
-    '- Do not invent tasks that need skills absent from the list.',
-    '- Do not repeat the same task with a different wording.',
-    '',
-    'Reply with JSON exactly in this shape:',
-    '{"candidates":[{"title":"short imperative task in Chinese","skills":["skill-name"],"needs":"what the user must have on hand, in Chinese","cluster":"short grouping label","type":"opportunity|maintenance"}]}',
-  ].join('\n')
-}
-
-/** Ask the judge to score the candidates. */
-function buildJudgePrompt(candidates) {
-  const lines = candidates.map((c, i) => {
-    return [String(i + 1) + '. ' + c.title, '   skills: ' + (c.skills || []).join(', '), '   needs: ' + c.needs].join('\n')
-  })
-  return [
-    'A recommender proposed these tasks for a user. You do not know:',
-    '- what files, documents or data the user has on hand,',
-    '- how much time or energy they have today,',
-    '- what they are currently working on.',
-    '',
-    'Tasks:',
-    '',
-    lines.join('\n'),
-    '',
-    'Score every task from 0 to 100 on:',
-    '- executable: could the user start this today without hunting for prerequisites?',
-    '- value: is there a real payoff, or is it busywork?',
-    '- fit: would a real person plausibly want this as their first action today?',
-    'Set verdict to "recommend" for a task worth showing, "maybe" for a reasonable one, and',
-    '"reject" only when it is vague, redundant, or needs something the user almost certainly',
-    'does not have. Interesting ideas the user might not have thought of are worth showing;',
-    'a useful idea does not have to be a certain win.',
-    '',
-    'Reply with JSON exactly in this shape:',
-    '{"judgments":[{"index":1,"executable":0,"value":0,"fit":0,"verdict":"maybe","reason":"short reason in Chinese"}]}',
-  ].join('\n')
-}
-
-/** Deterministic selection: de-duplicate, cap clusters, keep one maintenance seat. */
 function selectRows(candidates, judgments) {
   const byIndex = new Map()
   for (const judgment of judgments) byIndex.set(Number(judgment.index), judgment)
@@ -319,20 +234,18 @@ function selectRows(candidates, judgments) {
     const executable = Number(judgment.executable) || 0
     const value = Number(judgment.value) || 0
     const fit = Number(judgment.fit) || 0
-    const score = Math.round(executable * 0.4 + value * 0.3 + fit * 0.3)
     scored.push({
       title: String(candidate.title || ''),
-      skills: Array.isArray(candidate.skills) ? candidate.skills.filter((s) => typeof s === 'string') : [],
+      skills: Array.isArray(candidate.skills) ? candidate.skills : [],
       needs: String(candidate.needs || ''),
-      cluster: String(candidate.cluster || 'misc'),
+      cluster: String(candidate.cluster || familyOf(candidate.skills[0] || 'misc')),
       type: candidate.type === 'maintenance' ? 'maintenance' : 'opportunity',
-      score,
+      score: Math.round(executable * 0.4 + value * 0.3 + fit * 0.3),
       verdict: String(judgment.verdict || 'maybe'),
       reason: String(judgment.reason || ''),
     })
   }
 
-  // Reject explicitly, and anything under the floor.
   const survivors = scored.filter((c) => c.verdict !== 'reject' && c.score >= SILENCE_FLOOR)
   const diagnostics = scored
     .slice()
@@ -376,31 +289,10 @@ function selectRows(candidates, judgments) {
   return { rows: chosen.slice(0, FINAL_COUNT), silent: false, considered: scored.length, diagnostics }
 }
 
-/**
- * Whether the catalogue is rich enough to generate from.
- *
- * The boot-time read sees only the global layer, which in a profile that mounts
- * `skill-filesystem` per agent preset holds as little as one bundled skill. A
- * generation started from that produces tasks for a catalogue the user does not
- * actually have, so it waits for the agent-scoped read instead — unless the
- * global layer is already substantial, which happens in profiles whose user
- * roots carry the real set.
- *
- * @returns true when generation may run.
- */
-function catalogueReady() {
-  if (catalogue === undefined || !Array.isArray(catalogue.skills)) return false
-  if (catalogue.skills.length === 0) return false
-  if (catalogue.origin === 'agent') return true
-  return catalogue.skills.length >= GLOBAL_FLOOR_FOR_GENERATION
-}
-
 /** Run the whole pipeline for one Session, caching the outcome. */
-async function generate(ctx, sessionKey) {
+async function generate(ctx, options, sessionKey) {
   const cached = results.get(sessionKey)
   if (cached !== undefined) {
-    // Failures are cached too, briefly: an un-cached failure makes every poll
-    // start another pair of model calls.
     const ttl = cached.payload.error ? FAILURE_TTL_MS : RESULT_TTL_MS
     if (Date.now() - cached.at < ttl) return cached.payload
   }
@@ -410,34 +302,37 @@ async function generate(ctx, sessionKey) {
   }
 
   try {
-    const selection = await resolveModel(ctx)
-    const skills = buildMenu(catalogue.skills, 6, 90)
+    const rules = createRules()
+    const llm = createLlm({ complete })
+    const polisher = options.polish === 'llm' ? llm : rules
+    const judge = options.judge === 'llm' ? llm : rules
+    const needsModel = options.polish === 'llm' || options.judge === 'llm'
+    const selection = needsModel ? await resolveModel(ctx) : { provider: '', model: '' }
 
-    const generated = await complete(ctx, selection, {
-      system: GENERATE_SYSTEM,
-      user: buildGeneratePrompt(skills),
-      temperature: 0.7,
-    }, undefined)
-    const parsed = parseJson(generated, '{', '}')
-    const candidates = parsed && Array.isArray(parsed.candidates) ? parsed.candidates.slice(0, 40) : []
+    const clusters = polisher.cluster(catalogue.skills)
+    const menu = buildMenu(catalogue.skills, clusters, MENU_PER_FAMILY, MENU_MAX_LINES)
+
+    const candidates = await polisher.polish(ctx, selection, menu)
     if (candidates.length === 0) {
-      const payload = { ready: false, terminal: true, error: '模型没有返回可解析的候选任务' }
+      const payload = { ready: false, terminal: true, error: '没有产生候选任务' }
       results.set(sessionKey, { at: Date.now(), payload })
       return payload
     }
 
-    const judged = await complete(ctx, selection, {
-      system: JUDGE_SYSTEM,
-      user: buildJudgePrompt(candidates),
-      temperature: 0.2,
-    }, undefined)
-    const judgmentDoc = parseJson(judged, '{', '}')
-    const judgments = judgmentDoc && Array.isArray(judgmentDoc.judgments) ? judgmentDoc.judgments : []
+    const judgments = await judge.judge(ctx, selection, candidates, {
+      recentSkills: recentlyShown(),
+      clusterLastUsed,
+      clusterCooldownMs: CLUSTER_COOLDOWN_MS,
+      now: Date.now(),
+    })
 
     const outcome = selectRows(candidates, judgments)
+    if (!outcome.silent) recordRound(outcome.rows)
+
     const payload = {
       ready: true,
-      model: selection.provider + '/' + selection.model,
+      backend: { polish: polisher.name, judge: judge.name },
+      model: needsModel ? selection.provider + '/' + selection.model : null,
       catalogued: catalogue.visible,
       considered: outcome.considered,
       silent: outcome.silent,
@@ -463,6 +358,28 @@ async function generate(ctx, sessionKey) {
   }
 }
 
+/**
+ * Start generation for a Session unless it is already cached or running.
+ * @param ctx - plugin context.
+ * @param options - resolved backend choice.
+ * @param sessionKey - Session identity.
+ */
+function kick(ctx, options, sessionKey) {
+  if (!catalogueReady()) return
+  const cached = results.get(sessionKey)
+  if (cached !== undefined) {
+    const ttl = cached.payload.error ? FAILURE_TTL_MS : RESULT_TTL_MS
+    if (Date.now() - cached.at < ttl) return
+  }
+  if (inFlight.has(sessionKey)) return
+  inFlight.add(sessionKey)
+  void generate(ctx, options, sessionKey)
+    .catch((error) => {
+      console.log('[skill-suggest] generation failed:', String(error && error.message ? error.message : error))
+    })
+    .finally(() => { inFlight.delete(sessionKey) })
+}
+
 /** JSON response helper. */
 function json(res, body, status = 200) {
   const text = JSON.stringify(body)
@@ -474,7 +391,17 @@ function json(res, body, status = 200) {
   res.end(text)
 }
 
-export async function apply(ctx) {
+/**
+ * @param ctx - plugin context.
+ * @param config - `polish` and `judge` choose a semantic backend each; both
+ *   default to `rules`, which needs no model.
+ */
+export async function apply(ctx, config = {}) {
+  const options = {
+    polish: config.polish === 'llm' ? 'llm' : 'rules',
+    judge: config.judge === 'llm' ? 'llm' : 'rules',
+  }
+
   await publishFrom(ctx, { cwd: process.cwd() }, 'global')
 
   ctx.on('agent/created', (payload) => {
@@ -483,9 +410,8 @@ export async function apply(ctx) {
     const read = () => {
       void readAgentView(ctx, agent, payload.signal)
         .then(() => {
-          // Warm the recommendations while the user is still reading the blank
-          // page: two model calls take far longer than one page load.
-          if (agent.id) kick(ctx, agent.id)
+          // Warm the recommendations while the user is still on the blank page.
+          if (agent.id) kick(ctx, options, agent.id)
         })
         .catch((error) => {
           console.log('[skill-suggest] agent read failed:', String(error && error.message ? error.message : error))
@@ -532,14 +458,11 @@ export async function apply(ctx) {
         }
       }
       if (!catalogueReady()) {
-        // Not an error: the agent-scoped read has not landed yet. The client
-        // keeps polling and generation starts on a later request.
         json(res, { ready: false, pending: true, reason: 'catalogue not ready' }, 202)
         return
       }
-      // Never block the page on two model calls: start the work and let the
-      // caller poll, which is what the warm-up path does too.
-      kick(ctx, sessionKey)
+      // Never block the page on model calls: start the work and let the caller poll.
+      kick(ctx, options, sessionKey)
       json(res, { ready: false, pending: true }, 202)
     },
   }))

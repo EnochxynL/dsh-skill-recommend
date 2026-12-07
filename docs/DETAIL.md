@@ -73,3 +73,29 @@ dock 行是全宽的，卡片用 `max-width: var(--dsh-composer-card-max-width, 
 ## 路线图
 
 见 [ROADMAP.md](ROADMAP.md)。
+## 语义后端（可切换）
+
+三个阶段各选一个后端，配置在 `cordis.patch.yml`：
+
+```yaml
+config:
+  polish: rules   # rules | llm
+  judge: rules    # rules | llm
+```
+
+| 后端 | 分族 | 润色 | 自评价 | 成本 |
+|---|---|---|---|---|
+| `rules` | 名字前缀 | 描述首句（去路由套话、按词/子句截断） | 关键词信号 + 新鲜度 + 簇冷却 | 0，毫秒级 |
+| `llm` | 名字前缀 | 受限辅助调用（14–18 条候选） | 独立受限辅助调用 | 约 40 s / 两次调用 |
+
+默认两者都是 `rules`：**没有模型余额也能用**，实测一次生成约 0.5 s。
+把 `judge` 单独设为 `llm` 就是「规则出候选 + 模型打分」的中间形态。
+
+设计取舍与四档后端（含 CPU 语义模型、本地 LLM）见
+[DESIGN-semantic-layer.md](DESIGN-semantic-layer.md)。
+
+### rules 后端的已知短板
+
+- **不翻译**：MATLAB 那批 skill 的 description 是英文，标题就是英文
+- **打分粗糙**：靠关键词信号，同分常见；区分度远低于模型判断
+- 这两点是 `llm` 后端的价值所在，也是保留它的原因

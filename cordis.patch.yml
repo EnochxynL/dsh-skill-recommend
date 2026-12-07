@@ -1,4 +1,8 @@
 - insert:
     - id: skill-suggest
       name: '@local/dsh-skill-suggest'
-      config: {}
+      config:
+        # Which semantic backend serves each phase: 'rules' needs no model,
+        # 'llm' is a constrained auxiliary call through ctx.llm.
+        polish: rules
+        judge: rules

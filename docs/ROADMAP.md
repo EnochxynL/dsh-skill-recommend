@@ -4,7 +4,8 @@
 
 ## 0.1.x — 先把 skill 链路做扎实
 
-- [ ] **抽出语义层（三个功能一条缝，四档后端）**
+- [x] **抽出语义层（三个功能一条缝，四档后端）** —— 已完成 R0（纯规则）与 R3（受限辅助调用），
+  按 polish / judge 分别可选；R1（CPU 语义模型）、R2（本地 LLM 端点）待做
   见 [DESIGN-semantic-layer.md](DESIGN-semantic-layer.md)。分族 / 润色 / 自评价共用一个
   `SemanticBackend` 接口；后端从纯规则、CPU 语义模型、CPU 本地 LLM 到受限辅助调用可换。
   三者失败代价不对称，应分别选档，不是一档全包。
