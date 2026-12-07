@@ -1,31 +1,24 @@
-// v0.1.1: hero-only recommendation card.
+// v0.1.2: hero-only recommendation card, now backed by generated tasks.
 //
 // Slot: conversation.input.dock — the only full-width slot that renders on the
 // blank home (composer.dock needs an existing Session, hero.frame does not
 // render there). It sits directly above the composer card.
 //
-// Lifecycle: this card exists to help write the FIRST prompt. It renders only
-// while the Session is blank and the user has not submitted yet, and unmounts
-// once that is no longer true, so it never competes with a running
-// conversation. One read per blank Session; a new blank Session reads again.
+// Lifecycle: this card helps write the FIRST prompt. It renders only while the
+// Session is blank and no prompt has been attempted, and unmounts otherwise.
 //
-// Width: the dock row spans the window, so the card is centred at the
-// composer's own max width instead of stretching to the edges.
+// Data: the host runs candidate generation and an independent judge, so the
+// first answer is not ready immediately — the card polls a pending response
+// instead of blocking the page.
 window.__ModuleLoader__.load({
   id: '@local/dsh-skill-suggest',
   factory(require) {
     const React = require('react')
     const h = React.createElement
 
-    const ROUTE = '/skill-suggest/skills'
-    const MAX_ROWS = 3
-
-    /** First sentence of a description, trimmed for a one-line row. */
-    function summarize(text, limit) {
-      if (typeof text !== 'string' || text.length === 0) return ''
-      const cut = text.split(/[。.!?！？\n]/)[0] || text
-      return cut.length > limit ? cut.slice(0, limit - 1) + '…' : cut
-    }
+    const ROUTE = '/skill-suggest/recommend'
+    const POLL_MS = 3000
+    const MAX_POLLS = 24
 
     /** Whether this card still has a job: a blank Session with no prompt sent. */
     function shouldShow(session) {
@@ -43,7 +36,7 @@ window.__ModuleLoader__.load({
         onClick: () => onPick(item),
         onMouseEnter: () => setHovered(index),
         onMouseLeave: () => setHovered(null),
-        title: item.description || '',
+        title: (item.reason || '') + (item.needs ? '\n需要：' + item.needs : ''),
         style: {
           display: 'flex',
           alignItems: 'baseline',
@@ -70,45 +63,67 @@ window.__ModuleLoader__.load({
             background: 'var(--dsw-alias-bg-tertiary, rgba(127,127,127,0.16))',
             color: 'var(--dsw-alias-text-secondary, inherit)',
           },
-        }, item.name),
-        h('span', { style: { flex: '1 1 auto', minWidth: 0 } }, summarize(item.description, 46)),
+        }, item.skill || 'skill'),
+        h('span', { style: { flex: '1 1 auto', minWidth: 0 } }, item.title),
       )
     }
 
     function SuggestCard(props) {
       const actions = props && props.inputActions
       const session = props && props.session
-      const visible = shouldShow(session)
       const sessionId = props && props.sessionId
+      const visible = shouldShow(session)
 
       const [hovered, setHovered] = React.useState(null)
-      const [data, setData] = React.useState(null)
+      const [state, setState] = React.useState({ phase: 'idle', data: null })
 
       React.useEffect(() => {
         if (!visible) return undefined
         let cancelled = false
-        void (async () => {
+        let timer = null
+        let polls = 0
+
+        const tick = async () => {
+          polls += 1
           try {
-            const res = await fetch(ROUTE, { headers: { accept: 'application/json' } })
-            if (!res.ok) return
+            const query = sessionId ? ('?session=' + encodeURIComponent(sessionId)) : ''
+            const res = await fetch(ROUTE + query, { headers: { accept: 'application/json' } })
+            if (cancelled) return
             const body = await res.json()
-            if (!cancelled && Array.isArray(body.skills)) setData(body)
+            if (body && body.ready === true) {
+              setState({ phase: 'ready', data: body })
+              return
+            }
+            if (body && body.reason === 'catalogue empty') {
+              setState({ phase: 'empty', data: null })
+              return
+            }
+            setState({ phase: 'pending', data: null })
           } catch (error) {
-            // A failed read simply leaves the card out; it must never block the composer.
+            if (cancelled) return
+            setState({ phase: 'pending', data: null })
           }
-        })()
-        return () => { cancelled = true }
+          if (!cancelled && polls < MAX_POLLS) timer = setTimeout(tick, POLL_MS)
+          else if (!cancelled) setState({ phase: 'timeout', data: null })
+        }
+
+        setState({ phase: 'pending', data: null })
+        void tick()
+        return () => { cancelled = true; if (timer) clearTimeout(timer) }
       }, [visible, sessionId])
 
-      // Unmount the whole thing once the conversation starts.
       if (!visible) return null
-      if (data === null || data.skills.length === 0) return null
+      if (state.phase === 'empty' || state.phase === 'timeout') return null
 
-      const rows = data.skills.slice(0, MAX_ROWS)
+      const rows = state.phase === 'ready' && state.data
+        ? (state.data.silent ? [] : state.data.recommendations.slice(0, 3))
+        : []
+
+      // Silence is a legitimate outcome: nothing scored high enough today.
+      if (state.phase === 'ready' && state.data && state.data.silent) return null
+
       const pick = (item) => {
-        if (actions && typeof actions.setDraft === 'function') {
-          actions.setDraft('用 ' + item.name + ' 这个 skill 帮我做一件事：')
-        }
+        if (actions && typeof actions.setDraft === 'function') actions.setDraft(item.prompt)
       }
 
       return h('div', {
@@ -134,9 +149,11 @@ window.__ModuleLoader__.load({
               color: 'var(--dsw-alias-text-secondary, inherit)',
               opacity: 0.8,
             },
-          }, '今天可以做 · ' + String(data.visible) + ' 个可用 skill'),
+          }, state.phase === 'ready'
+            ? '今天可以做'
+            : '今天可以做 · 正在挑选…'),
           rows.map((item, i) => h(Row, {
-            key: item.name,
+            key: (item.skill || '') + '|' + item.title,
             item,
             index: i,
             hovered,

@@ -4,53 +4,60 @@
 
 ## 它做什么
 
-读取本 Harness 已发现的 skill（DSH 原生注册表，不扫盘），列出少量可用能力，点击填入输入框。不自动发送。
+读 DSH 原生 skill 注册表 → 让模型基于这份能力清单提出候选任务 → 用**独立的第二次调用**给候选打分 → 用确定性规则挑出最多 3 条。
+
+不是「列出几个 skill」，而是「根据这些 skill 提出今天能动手做的事」。
+
+## 流水线
+
+1. **读目录**：`ctx.skills.snapshot({ cwd, scope: agent })`
+   - `scope` 决定读哪几层；省略只读全局层（`skill-filesystem` 按 agent preset 分层挂载）
+   - `cwd` 取自 `ctx.workingDirectory.ensure(agent, signal)`
+2. **过滤**：丢弃 `disable-model-invocation` 的 skill——模型看不见它，推荐也不该推它
+3. **组菜单**：按「名字第一段」分族，**轮转采样**（每族最多 6 条、总共 90 行）
+   - 目录可能极度偏斜（MATLAB 安装占 95%），照搬比例会让模型和 judge 只会提那一族
+4. **生成候选**：一次 LLM 调用，要求 14–18 条，并明确要求跨族分布
+5. **judge**：**独立第二次调用**，只拿到任务标题/skill/needs，拿不到生成器的任何自评；输出 executable / value / fit 与 verdict
+6. **确定性挑选**：`score = 0.4·executable + 0.3·value + 0.3·fit`
+   - verdict=reject 或 score < 40 淘汰
+   - 同簇内 skill 集合真包含 → 视为同一任务，去重
+   - 每簇最多 1 条；保留 1 个维护位
+   - **全军覆没时返回空**（silent）：宁可不说，也不硬凑
+
+## 延迟与缓存
+
+两次模型调用约 40 秒，所以：
+
+- `agent/created` 时后台**预热**该会话的推荐（用户还在看空白页时就开跑）
+- `GET /skill-suggest/recommend?session=<id>` 立即返回 `202 {pending:true}`，客户端每 3 秒轮询
+- 同一会话结果缓存 10 分钟
 
 ## 生命周期
 
-只在同时满足以下条件时渲染，否则整个组件卸载：
-
-- `session.blank === true`
-- `session.promptAttempted !== true`
-- `session.running !== true`
-
-即：空白会话、尚未提交、没有在跑。对话开始后卡片消失，不再占用任何空间。
-
-每个空白会话读取一次目录；新开空白会话会重新读取。
-
-## 数据来源
-
-`GET /skill-suggest/skills` —— 宿主侧从 `ctx.skills` 读取：
-
-- 用 agent 当 `scope`、`cwd` 取自 `ctx.workingDirectory.ensure()`，这是唯一能看到完整 skill 集的读法（`skill-filesystem` 按 agent preset 分层挂载）
-- 过滤掉 `disable-model-invocation` 的 skill：模型看不见它，推荐也不该推它
-- 附带注入一份到 `globalThis.__SKILL_SUGGEST_CATALOG__` 作为首屏回退
+只在 `session.blank === true`、未提交、未运行时渲染，否则整个组件卸载。
 
 ## 插槽与位置
 
-用 `conversation.input.dock`：空白首页可用的唯一全宽顺序流插槽，位于**输入框正上方**。
-
-实测其他候选：
+`conversation.input.dock`：空白首页可用的唯一全宽顺序流插槽，位于**输入框正上方**。
 
 | 插槽 | 空白首页渲染 | 说明 |
 |---|---|---|
-| `conversation.input.dock` | 是 | 输入框上方，全宽 |
+| `conversation.input.dock` | 是 | 输入框上方，全宽 ← 采用 |
 | `conversation.hero.options` | 是 | New Session 行右端，空间小 |
 | `shell.overlay` | 是 | 页面顶部浮层，需绝对定位 |
-| `conversation.composer.dock` | 否 | 需要已存在的会话（即输入框下方不可用于空白页） |
-| `conversation.hero.frame` | 否 | HOC，包裹滚动体；两端都不是目标位置 |
+| `conversation.composer.dock` | 否 | 需要已存在的会话 |
+| `conversation.hero.frame` | 否 | HOC，包裹滚动体 |
 
-**已知限制**：DSH 没有提供「标题」与「工作区/模式行」之间的插槽，因此卡片无法放在
-「Into the Unknown」下方、「工作区行」上方；当前位置是输入框正上方。hero 区可用的
-插槽只有 `brand.mark`（标题前）、`workspace`、`agentPreset`、`options`（行内右端）。
+**已知限制**：DSH 没有「标题」与「工作区/模式行」之间的插槽，因此卡片无法放在
+「Into the Unknown」下方、「工作区行」上方。位置优化留作后续。
 
 ## 宽度
 
-dock 行本身是全宽的，卡片因此用 `max-width: var(--dsh-composer-card-max-width, 720px)`
-居中，与输入框对齐，避免拉伸到窗口边缘和压住相邻行。
+dock 行是全宽的，卡片用 `max-width: var(--dsh-composer-card-max-width, 720px)` 居中，
+与输入框对齐。
 
-## 当前状态（0.1.1）
+## 接口
 
-推荐内容是**直接列出前 3 个可用 skill**，尚未做候选生成与排序。
-
-待做：簇约束的候选生成、judge 独立评分、确定性选择器。
+- `GET /skill-suggest/skills` — 当前目录（agent 视角）
+- `GET /skill-suggest/recommend?session=<id>` — 推荐；`202` 表示生成中
+- `GET /skill-suggest/ping` — 路由连通性探针
