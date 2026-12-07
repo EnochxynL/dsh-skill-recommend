@@ -134,8 +134,20 @@ export function createRules() {
       })
     },
 
-    async judge(_ctx, _selection, candidates, hints) {
-      const now = hints.now ?? Date.now()
+    /**
+     * Score intrinsic quality only.
+     *
+     * Novelty and cluster cooldown deliberately live in selection, not here:
+     * a judgement is a property of the task, while "we showed this an hour ago"
+     * is a property of the moment. Folding the moment into the score would
+     * freeze a pooled result and make shuffle impossible.
+     *
+     * @param _ctx - unused.
+     * @param _selection - unused.
+     * @param candidates - proposed tasks.
+     * @returns one judgement per candidate.
+     */
+    async judge(_ctx, _selection, candidates) {
       return candidates.map((candidate, index) => {
         const text = candidate.title || ''
         let executable = 55
@@ -146,19 +158,10 @@ export function createRules() {
         if (PRODUCES_SIGNALS.test(text)) value += 8
         if (BUSYWORK_SIGNALS.test(text)) value -= 6
 
-        let fit = 58
-        // Novelty: a skill pushed in a recent round must not come back at once.
-        if (hints.recentSkills && candidate.skills.some((s) => hints.recentSkills.has(s))) fit -= 35
-        // Cluster cooldown: let a different capability area lead this round.
-        const lastCluster = hints.clusterLastUsed && hints.clusterLastUsed.get(candidate.cluster)
-        if (lastCluster !== undefined) {
-          const age = now - lastCluster
-          if (age < hints.clusterCooldownMs) fit -= 22
-        }
+        const fit = 58
 
         executable = Math.max(0, Math.min(100, executable))
         value = Math.max(0, Math.min(100, value))
-        fit = Math.max(0, Math.min(100, fit))
         const score = Math.round(executable * 0.4 + value * 0.3 + fit * 0.3)
         const verdict = score >= 55 ? 'recommend' : score >= 40 ? 'maybe' : 'reject'
         return { index: index + 1, executable, value, fit, verdict, reason: '规则评分' }

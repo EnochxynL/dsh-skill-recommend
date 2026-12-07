@@ -1,18 +1,17 @@
 /**
  * Host half of the skill-suggest bundle.
  *
- * Pipeline for one blank Session:
- *   1. read the agent-scoped skill catalogue (DSH owns discovery and policy),
- *   2. drop skills the model cannot invoke,
- *   3. build a family-balanced menu,
- *   4. let a semantic backend turn the menu into candidate tasks,
- *   5. let a semantic backend score them,
- *   6. pick the final rows with deterministic rules (cluster cap, one
- *      maintenance seat, task-level de-duplication, and permission to return
- *      nothing).
+ * Two stages, deliberately separated:
  *
- * Steps 4–5 are swappable per phase: `rules` needs no model at all, `llm` is a
- * constrained auxiliary call. See `docs/DESIGN-semantic-layer.md`.
+ *   POOL     — build once per catalogue: balanced menu → candidates → intrinsic
+ *              scores. This is the expensive stage and the only one that may
+ *              call a model.
+ *   SELECT   — pick a few rows from the pool. Cheap, repeatable, and the place
+ *              where "already shown" and "this cluster just led" belong,
+ *              because those depend on the moment rather than the task.
+ *
+ * That split is what makes "换一换" a reshuffle instead of a regeneration: the
+ * user browses the pool, and only the selection cursor moves.
  */
 
 import { buildMenu, createLlm, createRules, familyOf } from './semantic.js'
@@ -23,36 +22,43 @@ const GLOBAL_KEY = '__SKILL_SUGGEST_CATALOG__'
 /** Live catalogue. */
 const SKILLS_ROUTE = '/skill-suggest/skills'
 
-/** Generated recommendations for one Session. */
+/** Pool-backed recommendations for one Session. */
 const RECOMMEND_ROUTE = '/skill-suggest/recommend'
 
 /** Plain-handler dispatch probe. */
 const PING_ROUTE = '/skill-suggest/ping'
 
-/** How long a generated result is reused for the same Session. */
-const RESULT_TTL_MS = 10 * 60 * 1000
+/** How long a built pool is reused. */
+const POOL_TTL_MS = 30 * 60 * 1000
 
-/** How long a failed generation is remembered, so polling cannot retry-storm. */
+/** How long a failed pool build is remembered, so polling cannot retry-storm. */
 const FAILURE_TTL_MS = 60 * 1000
 
 /** Below this judged score nothing is worth showing. */
 const SILENCE_FLOOR = 40
 
-/** Maximum rows the card shows. */
+/** Rows the card shows. */
 const FINAL_COUNT = 3
+
+/** How many top-scoring candidates the shuffle may rotate within. */
+const POOL_WINDOW = 12
 
 /** A global-layer catalogue at least this large is usable without an agent read. */
 const GLOBAL_FLOOR_FOR_GENERATION = 20
 
-/** Menu shape: at most this many rows per family, and this many rows overall. */
+/** Menu shape. */
 const MENU_PER_FAMILY = 6
 const MENU_MAX_LINES = 90
 
 /** Round cooldown before the same cluster may lead again. */
 const CLUSTER_COOLDOWN_MS = 30 * 60 * 1000
 
-/** How many recent rounds count as "already shown" for novelty scoring. */
+/** How many recent rounds count as "already shown". */
 const RECENT_ROUNDS = 3
+
+/** Penalties applied at selection time, not baked into the pool. */
+const NOVELTY_PENALTY = 25
+const CLUSTER_COOLDOWN_PENALTY = 12
 
 /** Services this plugin needs before it can activate. */
 export const inject = ['skills', 'webServer', 'workingDirectory', 'llm']
@@ -73,16 +79,22 @@ function toRow(skill) {
   }
 }
 
-/** Last successful catalogue, or undefined before the first read. */
+/** Last successful catalogue. */
 let catalogue
 
-/** Per-Session recommendation cache. */
-const results = new Map()
+/** Built pool: scored candidates plus the backend that produced them. */
+let pool
 
-/** Sessions whose generation is currently in flight. */
-const inFlight = new Set()
+/** Pool build error, remembered briefly. */
+let poolFailure
 
-/** Skill names shown in recent rounds, for novelty scoring. */
+/** Whether a pool build is running. */
+let poolBuilding = false
+
+/** Per-Session selection cursor. */
+const sessions = new Map()
+
+/** Skill names shown in recent rounds. */
 const recentRounds = []
 
 /** Cluster label → timestamp it last led a round. */
@@ -128,15 +140,12 @@ async function readAgentView(ctx, agent, signal) {
 }
 
 /**
- * Whether the catalogue is rich enough to generate from.
+ * Whether the catalogue is rich enough to build a pool from.
  *
  * The boot-time read sees only the global layer, which in a profile that mounts
- * `skill-filesystem` per agent preset holds as little as one bundled skill. A
- * generation started from that produces tasks for a catalogue the user does not
- * actually have, so it waits for the agent-scoped read instead — unless the
- * global layer is already substantial.
+ * `skill-filesystem` per agent preset holds as little as one bundled skill.
  *
- * @returns true when generation may run.
+ * @returns true when a pool may be built.
  */
 function catalogueReady() {
   if (catalogue === undefined || !Array.isArray(catalogue.skills)) return false
@@ -145,10 +154,13 @@ function catalogueReady() {
   return catalogue.skills.length >= GLOBAL_FLOOR_FOR_GENERATION
 }
 
-/**
- * Pick the provider/model for auxiliary calls: the deployment default when
- * available, otherwise the first registered provider and its first model.
- */
+/** Identity of the current catalogue, so a changed catalogue invalidates the pool. */
+function catalogueSignature() {
+  if (catalogue === undefined) return 'none'
+  return catalogue.origin + ':' + String(catalogue.visible)
+}
+
+/** Pick the provider/model for auxiliary calls. */
 async function resolveModel(ctx) {
   try {
     if (ctx.agentDefaultModel && typeof ctx.agentDefaultModel.currentSelection === 'function') {
@@ -168,13 +180,7 @@ async function resolveModel(ctx) {
 
 /**
  * Stream one completion and collect its text.
- * An `error` finish carries no text, so it is raised rather than silently
- * returned as an empty answer.
- *
- * @param ctx - plugin context owning `llm`.
- * @param selection - provider/model pair.
- * @param request - system, user, temperature.
- * @returns the assembled text.
+ * An `error` finish carries no text, so it is raised rather than returned empty.
  */
 async function complete(ctx, selection, request) {
   let text = ''
@@ -201,7 +207,14 @@ async function complete(ctx, selection, request) {
   return text
 }
 
-/** Remember what was shown, so the next round can prefer something new. */
+/** Skill names shown recently, across Sessions. */
+function recentlyShown() {
+  const set = new Set()
+  for (const round of recentRounds) for (const name of round) set.add(name)
+  return set
+}
+
+/** Remember a round so the next selection prefers something new. */
 function recordRound(rows) {
   recentRounds.push(new Set(rows.flatMap((row) => row.skills)))
   while (recentRounds.length > RECENT_ROUNDS) recentRounds.shift()
@@ -209,28 +222,37 @@ function recordRound(rows) {
   for (const row of rows) clusterLastUsed.set(row.cluster, now)
 }
 
-/** Skill names shown recently. */
-function recentlyShown() {
-  const set = new Set()
-  for (const round of recentRounds) for (const name of round) set.add(name)
-  return set
-}
-
 /**
- * Deterministic selection: de-duplicate, cap clusters, keep one maintenance seat.
- * @param candidates - proposed tasks.
- * @param judgments - scores keyed by 1-based candidate index.
- * @returns chosen rows plus diagnostics.
+ * Build the pool: candidates plus intrinsic scores.
+ *
+ * Nothing moment-dependent is computed here — the same pool serves every
+ * Session and every shuffle until the catalogue changes or the TTL expires.
+ *
+ * @param ctx - plugin context.
+ * @param options - backend choice.
+ * @returns the pool.
  */
-function selectRows(candidates, judgments) {
+async function buildPool(ctx, options) {
+  const rules = createRules()
+  const llm = createLlm({ complete })
+  const polisher = options.polish === 'llm' ? llm : rules
+  const judge = options.judge === 'llm' ? llm : rules
+  const needsModel = options.polish === 'llm' || options.judge === 'llm'
+  const selection = needsModel ? await resolveModel(ctx) : { provider: '', model: '' }
+
+  const clusters = polisher.cluster(catalogue.skills)
+  const menu = buildMenu(catalogue.skills, clusters, MENU_PER_FAMILY, MENU_MAX_LINES)
+  const candidates = await polisher.polish(ctx, selection, menu)
+  const judgments = await judge.judge(ctx, selection, candidates)
+
   const byIndex = new Map()
   for (const judgment of judgments) byIndex.set(Number(judgment.index), judgment)
 
   const scored = []
   for (let i = 0; i < candidates.length; i += 1) {
-    const candidate = candidates[i]
     const judgment = byIndex.get(i + 1)
     if (judgment === undefined) continue
+    const candidate = candidates[i]
     const executable = Number(judgment.executable) || 0
     const value = Number(judgment.value) || 0
     const fit = Number(judgment.fit) || 0
@@ -246,39 +268,78 @@ function selectRows(candidates, judgments) {
     })
   }
 
-  const survivors = scored.filter((c) => c.verdict !== 'reject' && c.score >= SILENCE_FLOOR)
-  const diagnostics = scored
-    .slice()
-    .sort((a, b) => b.score - a.score)
-    .slice(0, 6)
-    .map((c) => ({ title: c.title, score: c.score, verdict: c.verdict }))
-  if (survivors.length === 0) return { rows: [], silent: true, considered: scored.length, diagnostics }
-
-  // Task-level de-duplication: within one cluster, a skill set contained in
-  // another is the same task worded differently.
-  const deduped = []
-  for (const candidate of survivors.sort((a, b) => b.score - a.score)) {
-    let conflict = false
-    for (const kept of deduped) {
-      if (kept.cluster !== candidate.cluster) continue
-      if (candidate.skills.length === 0 || kept.skills.length === 0) continue
-      const subset = candidate.skills.every((s) => kept.skills.includes(s))
-      const superset = kept.skills.every((s) => candidate.skills.includes(s))
-      if ((subset || superset) && candidate.skills.length !== kept.skills.length) { conflict = true; break }
-    }
-    if (!conflict) deduped.push(candidate)
+  return {
+    at: Date.now(),
+    signature: catalogueSignature(),
+    backend: { polish: polisher.name, judge: judge.name },
+    model: needsModel ? selection.provider + '/' + selection.model : null,
+    catalogued: catalogue.visible,
+    scored,
   }
+}
 
-  // One row per cluster, plus a maintenance seat, so the card never shows three
-  // near-identical tasks.
+/** Start a pool build unless one is already running. */
+function kickPool(ctx, options) {
+  if (!catalogueReady()) return
+  if (poolBuilding) return
+  const signature = catalogueSignature()
+  if (pool !== undefined && pool.signature === signature && Date.now() - pool.at < POOL_TTL_MS) return
+  if (poolFailure !== undefined && Date.now() - poolFailure.at < FAILURE_TTL_MS) return
+
+  poolBuilding = true
+  void buildPool(ctx, options)
+    .then((built) => { pool = built; poolFailure = undefined })
+    .catch((error) => {
+      const message = String(error && error.message ? error.message : error)
+      console.log('[skill-suggest] pool build failed:', message)
+      poolFailure = { at: Date.now(), message }
+    })
+    .finally(() => { poolBuilding = false })
+}
+
+/**
+ * Pick rows from the pool.
+ *
+ * Novelty and cluster cooldown are applied here, so moving the cursor to a
+ * different slice of the pool is all a shuffle costs.
+ *
+ * @param built - the pool.
+ * @param session - per-Session state carrying the rotation offset.
+ * @param shuffle - whether the caller asked for a different slice.
+ * @returns chosen rows, or a silent result.
+ */
+function selectFromPool(built, session, shuffle) {
+  const now = Date.now()
+  const shown = recentlyShown()
+
+  const eligible = built.scored
+    .map((candidate) => {
+      let effective = candidate.score
+      if (candidate.skills.some((name) => shown.has(name))) effective -= NOVELTY_PENALTY
+      const last = clusterLastUsed.get(candidate.cluster)
+      if (last !== undefined && now - last < CLUSTER_COOLDOWN_MS) effective -= CLUSTER_COOLDOWN_PENALTY
+      return { ...candidate, effective }
+    })
+    .filter((candidate) => candidate.verdict !== 'reject' && candidate.effective >= SILENCE_FLOOR)
+    .sort((a, b) => b.effective - a.effective || a.title.localeCompare(b.title))
+
+  if (eligible.length === 0) return { rows: [], silent: true }
+
+  const window = eligible.slice(0, POOL_WINDOW)
+  const size = window.length
+  if (shuffle) session.offset = (session.offset + 1) % size
+  const offset = session.offset % size
+  const rotated = window.slice(offset).concat(window.slice(0, offset))
+
+  // One row per cluster, plus a maintenance seat when the pool offers one.
   const chosen = []
   const clusters = new Set()
-  const maintenance = deduped.find((c) => c.type === 'maintenance')
+  const maintenance = rotated.find((candidate) => candidate.type === 'maintenance')
   if (maintenance !== undefined) {
     chosen.push(maintenance)
     clusters.add(maintenance.cluster)
   }
-  for (const candidate of deduped) {
+  for (const candidate of rotated) {
     if (chosen.length >= FINAL_COUNT) break
     if (chosen.includes(candidate)) continue
     if (clusters.has(candidate.cluster)) continue
@@ -286,98 +347,45 @@ function selectRows(candidates, judgments) {
     clusters.add(candidate.cluster)
   }
 
-  return { rows: chosen.slice(0, FINAL_COUNT), silent: false, considered: scored.length, diagnostics }
+  return { rows: chosen.slice(0, FINAL_COUNT), silent: false }
 }
 
-/** Run the whole pipeline for one Session, caching the outcome. */
-async function generate(ctx, options, sessionKey) {
-  const cached = results.get(sessionKey)
-  if (cached !== undefined) {
-    const ttl = cached.payload.error ? FAILURE_TTL_MS : RESULT_TTL_MS
-    if (Date.now() - cached.at < ttl) return cached.payload
+/** Shape one response from a selection. */
+function toPayload(built, session, shuffle) {
+  if (poolFailure !== undefined && Date.now() - poolFailure.at < FAILURE_TTL_MS) {
+    return { ready: false, terminal: true, error: poolFailure.message }
   }
-
-  if (!catalogueReady()) {
-    return { ready: false, reason: 'catalogue not ready', pending: true }
-  }
-
-  try {
-    const rules = createRules()
-    const llm = createLlm({ complete })
-    const polisher = options.polish === 'llm' ? llm : rules
-    const judge = options.judge === 'llm' ? llm : rules
-    const needsModel = options.polish === 'llm' || options.judge === 'llm'
-    const selection = needsModel ? await resolveModel(ctx) : { provider: '', model: '' }
-
-    const clusters = polisher.cluster(catalogue.skills)
-    const menu = buildMenu(catalogue.skills, clusters, MENU_PER_FAMILY, MENU_MAX_LINES)
-
-    const candidates = await polisher.polish(ctx, selection, menu)
-    if (candidates.length === 0) {
-      const payload = { ready: false, terminal: true, error: '没有产生候选任务' }
-      results.set(sessionKey, { at: Date.now(), payload })
-      return payload
-    }
-
-    const judgments = await judge.judge(ctx, selection, candidates, {
-      recentSkills: recentlyShown(),
-      clusterLastUsed,
-      clusterCooldownMs: CLUSTER_COOLDOWN_MS,
-      now: Date.now(),
-    })
-
-    const outcome = selectRows(candidates, judgments)
-    if (!outcome.silent) recordRound(outcome.rows)
-
-    const payload = {
-      ready: true,
-      backend: { polish: polisher.name, judge: judge.name },
-      model: needsModel ? selection.provider + '/' + selection.model : null,
-      catalogued: catalogue.visible,
-      considered: outcome.considered,
-      silent: outcome.silent,
-      diagnostics: outcome.diagnostics,
-      recommendations: outcome.rows.map((row) => ({
-        title: row.title,
-        skill: row.skills[0] || '',
-        skills: row.skills,
-        needs: row.needs,
-        score: row.score,
-        reason: row.reason,
-        prompt: '用 ' + (row.skills[0] || '这个 skill') + ' 帮我做一件事：' + row.title,
-      })),
-    }
-    results.set(sessionKey, { at: Date.now(), payload })
-    return payload
-  } catch (error) {
-    const message = String(error && error.message ? error.message : error)
-    console.log('[skill-suggest] generation failed:', message)
-    const payload = { ready: false, terminal: true, error: message }
-    results.set(sessionKey, { at: Date.now(), payload })
-    return payload
+  const outcome = selectFromPool(built, session, shuffle)
+  if (!outcome.silent) recordRound(outcome.rows)
+  return {
+    ready: true,
+    backend: built.backend,
+    model: built.model,
+    catalogued: built.catalogued,
+    pooled: built.scored.length,
+    considered: built.scored.length,
+    silent: outcome.silent,
+    offset: session.offset,
+    recommendations: outcome.rows.map((row) => ({
+      title: row.title,
+      skill: row.skills[0] || '',
+      skills: row.skills,
+      needs: row.needs,
+      score: row.score,
+      reason: row.reason,
+      prompt: '用 ' + (row.skills[0] || '这个 skill') + ' 帮我做一件事：' + row.title,
+    })),
   }
 }
 
-/**
- * Start generation for a Session unless it is already cached or running.
- * @param ctx - plugin context.
- * @param options - resolved backend choice.
- * @param sessionKey - Session identity.
- */
-function kick(ctx, options, sessionKey) {
-  if (!catalogueReady()) return
-  const cached = results.get(sessionKey)
-  if (cached !== undefined) {
-    const ttl = cached.payload.error ? FAILURE_TTL_MS : RESULT_TTL_MS
-    if (Date.now() - cached.at < ttl) return
+/** Per-Session state. */
+function sessionState(key) {
+  let state = sessions.get(key)
+  if (state === undefined) {
+    state = { offset: 0 }
+    sessions.set(key, state)
   }
-  if (inFlight.has(sessionKey)) return
-  inFlight.add(sessionKey)
-  void generate(ctx, options, sessionKey)
-    .catch((error) => {
-      console.log('[skill-suggest] generation failed:', String(error && error.message ? error.message : error))
-    })
-    .finally(() => { inFlight.delete(sessionKey) })
+  return state
 }
 
 /** JSON response helper. */
@@ -410,8 +418,8 @@ export async function apply(ctx, config = {}) {
     const read = () => {
       void readAgentView(ctx, agent, payload.signal)
         .then(() => {
-          // Warm the recommendations while the user is still on the blank page.
-          if (agent.id) kick(ctx, options, agent.id)
+          // Warm the pool while the user is still on the blank page.
+          kickPool(ctx, options)
         })
         .catch((error) => {
           console.log('[skill-suggest] agent read failed:', String(error && error.message ? error.message : error))
@@ -445,25 +453,30 @@ export async function apply(ctx, config = {}) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: RECOMMEND_ROUTE,
-    handler: async (req, res) => {
+    handler: (req, res) => {
       if (req.method !== 'GET') { res.writeHead(405); res.end(); return }
       const url = new URL(req.url ?? '/', 'http://x')
       const sessionKey = url.searchParams.get('session') || 'default'
-      const cached = results.get(sessionKey)
-      if (cached !== undefined) {
-        const ttl = cached.payload.error ? FAILURE_TTL_MS : RESULT_TTL_MS
-        if (Date.now() - cached.at < ttl) {
-          json(res, cached.payload)
-          return
-        }
-      }
-      if (!catalogueReady()) {
-        json(res, { ready: false, pending: true, reason: 'catalogue not ready' }, 202)
+      const shuffle = url.searchParams.get('shuffle') === '1'
+
+      if (poolFailure !== undefined && Date.now() - poolFailure.at < FAILURE_TTL_MS) {
+        json(res, { ready: false, terminal: true, error: poolFailure.message })
         return
       }
-      // Never block the page on model calls: start the work and let the caller poll.
-      kick(ctx, options, sessionKey)
-      json(res, { ready: false, pending: true }, 202)
+
+      const fresh = pool !== undefined
+        && pool.signature === catalogueSignature()
+        && Date.now() - pool.at < POOL_TTL_MS
+
+      if (!fresh) {
+        // A shuffle must not trigger a rebuild: there is nothing to reshuffle yet.
+        const ready = catalogueReady()
+        kickPool(ctx, options)
+        json(res, { ready: false, pending: true, reason: ready ? 'pool building' : 'catalogue not ready' }, 202)
+        return
+      }
+
+      json(res, toPayload(pool, sessionState(sessionKey), shuffle))
     },
   }))
 }

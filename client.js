@@ -1,4 +1,4 @@
-// v0.1.2: hero-only recommendation card, now backed by generated tasks.
+// v0.1.3: hero-only recommendation card backed by a prebuilt pool.
 //
 // Slot: conversation.input.dock — the only full-width slot that renders on the
 // blank home (composer.dock needs an existing Session, hero.frame does not
@@ -7,9 +7,9 @@
 // Lifecycle: this card helps write the FIRST prompt. It renders only while the
 // Session is blank and no prompt has been attempted, and unmounts otherwise.
 //
-// Data: the host runs candidate generation and an independent judge, so the
-// first answer is not ready immediately — the card polls a pending response
-// instead of blocking the page.
+// Data: the host builds a pool once per catalogue and cheaply selects rows from
+// it, so "换一换" is a reshuffle rather than a regeneration — one request, no
+// model call, no waiting.
 window.__ModuleLoader__.load({
   id: '@local/dsh-skill-suggest',
   factory(require) {
@@ -76,6 +76,14 @@ window.__ModuleLoader__.load({
 
       const [hovered, setHovered] = React.useState(null)
       const [state, setState] = React.useState({ phase: 'idle', data: null })
+      const [busy, setBusy] = React.useState(false)
+
+      const query = React.useCallback((extra) => {
+        const parts = []
+        if (sessionId) parts.push('session=' + encodeURIComponent(sessionId))
+        if (extra) parts.push(extra)
+        return parts.length ? '?' + parts.join('&') : ''
+      }, [sessionId])
 
       React.useEffect(() => {
         if (!visible) return undefined
@@ -86,8 +94,7 @@ window.__ModuleLoader__.load({
         const tick = async () => {
           polls += 1
           try {
-            const query = sessionId ? ('?session=' + encodeURIComponent(sessionId)) : ''
-            const res = await fetch(ROUTE + query, { headers: { accept: 'application/json' } })
+            const res = await fetch(ROUTE + query(), { headers: { accept: 'application/json' } })
             if (cancelled) return
             const body = await res.json()
             if (body && body.ready === true) {
@@ -112,17 +119,30 @@ window.__ModuleLoader__.load({
         setState({ phase: 'pending', data: null })
         void tick()
         return () => { cancelled = true; if (timer) clearTimeout(timer) }
-      }, [visible, sessionId])
+      }, [visible, query])
+
+      // Reshuffle from the pool: the host already has the candidates, so this
+      // is one cheap request rather than another generation.
+      const shuffle = React.useCallback(async () => {
+        if (busy) return
+        setBusy(true)
+        try {
+          const res = await fetch(ROUTE + query('shuffle=1'), { headers: { accept: 'application/json' } })
+          const body = await res.json()
+          if (body && body.ready === true) setState({ phase: 'ready', data: body })
+          else if (body && body.terminal === true) setState({ phase: 'failed', data: null })
+        } catch (error) {
+          // Keep the current rows; a failed reshuffle should not empty the card.
+        } finally {
+          setBusy(false)
+        }
+      }, [busy, query])
 
       if (!visible) return null
       if (state.phase === 'empty' || state.phase === 'timeout' || state.phase === 'failed') return null
-
-      const rows = state.phase === 'ready' && state.data
-        ? (state.data.silent ? [] : state.data.recommendations.slice(0, 3))
-        : []
-
-      // Silence is a legitimate outcome: nothing scored high enough today.
       if (state.phase === 'ready' && state.data && state.data.silent) return null
+
+      const rows = state.phase === 'ready' && state.data ? state.data.recommendations.slice(0, 3) : []
 
       const pick = (item) => {
         if (actions && typeof actions.setDraft === 'function') actions.setDraft(item.prompt)
@@ -146,14 +166,34 @@ window.__ModuleLoader__.load({
         },
           h('div', {
             style: {
-              fontSize: '11px',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
               padding: '2px 10px 4px',
+              fontSize: '11px',
               color: 'var(--dsw-alias-text-secondary, inherit)',
-              opacity: 0.8,
+              opacity: 0.85,
             },
-          }, state.phase === 'ready'
-            ? '今天可以做'
-            : '今天可以做 · 正在挑选…'),
+          },
+            h('span', null, state.phase === 'ready' ? '今天可以做' : '今天可以做 · 正在挑选…'),
+            state.phase === 'ready'
+              ? h('button', {
+                type: 'button',
+                onClick: () => { void shuffle() },
+                disabled: busy,
+                title: '从同一批候选里换一组，不重新生成',
+                style: {
+                  border: 'none',
+                  background: 'transparent',
+                  color: 'inherit',
+                  cursor: busy ? 'default' : 'pointer',
+                  font: 'inherit',
+                  opacity: busy ? 0.5 : 1,
+                  padding: '0 2px',
+                },
+              }, busy ? '换一换…' : '换一换')
+              : null,
+          ),
           rows.map((item, i) => h(Row, {
             key: (item.skill || '') + '|' + item.title,
             item,
