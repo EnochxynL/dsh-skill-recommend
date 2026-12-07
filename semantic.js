@@ -195,7 +195,7 @@ function buildGeneratePrompt(menu) {
     '',
     menu.map(menuLine).join('\n'),
     '',
-    'Propose 14 to 18 candidate tasks. Each must be something this user could actually start right now',
+    'Propose 10 candidate tasks. Each must be something this user could actually start right now',
     'with what they plausibly already have. Rules:',
     '- Prefer tasks whose prerequisites are a sentence, not a file the user may not own.',
     '- Spread candidates across different skill families. Do not return more than three tasks from any',
@@ -224,17 +224,12 @@ function buildJudgePrompt(candidates) {
     '',
     lines.join('\n'),
     '',
-    'Score every task from 0 to 100 on:',
-    '- executable: could the user start this today without hunting for prerequisites?',
-    '- value: is there a real payoff, or is it busywork?',
-    '- fit: would a real person plausibly want this as their first action today?',
-    'Set verdict to "recommend" for a task worth showing, "maybe" for a reasonable one, and',
-    '"reject" only when it is vague, redundant, or needs something the user almost certainly',
-    'does not have. Interesting ideas the user might not have thought of are worth showing;',
-    'a useful idea does not have to be a certain win.',
+    'Score each task 0-100 on e (can start today without hunting), v (real payoff) and',
+    'f (would someone want this as their first action today).',
+    'd is "r" (show), "m" (maybe) or "x" (reject: vague, redundant, or needs something unlikely).',
     '',
-    'Reply with JSON exactly in this shape:',
-    '{"judgments":[{"index":1,"executable":0,"value":0,"fit":0,"verdict":"maybe","reason":"short reason in Chinese"}]}',
+    'Reply with compact JSON only:',
+    '{"j":[{"i":1,"e":0,"v":0,"f":0,"d":"m"}]}',
   ].join('\n')
 }
 
@@ -294,7 +289,16 @@ export function createLlm(deps) {
         temperature: 0.2,
       })
       const doc = parseObject(text)
-      return doc && Array.isArray(doc.judgments) ? doc.judgments : []
+      const list = doc && Array.isArray(doc.j) ? doc.j : (doc && Array.isArray(doc.judgments) ? doc.judgments : [])
+      const VERDICT = { r: 'recommend', m: 'maybe', x: 'reject' }
+      return list.map((row) => ({
+        index: Number(row.i ?? row.index),
+        executable: Number(row.e ?? row.executable) || 0,
+        value: Number(row.v ?? row.value) || 0,
+        fit: Number(row.f ?? row.fit) || 0,
+        verdict: VERDICT[row.d] || String(row.verdict || 'maybe'),
+        reason: String(row.reason || ''),
+      })).filter((row) => Number.isFinite(row.index))
     },
   }
 }

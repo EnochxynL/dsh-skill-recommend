@@ -47,8 +47,8 @@ const POOL_WINDOW = 12
 const GLOBAL_FLOOR_FOR_GENERATION = 20
 
 /** Menu shape. */
-const MENU_PER_FAMILY = 6
-const MENU_MAX_LINES = 90
+const MENU_PER_FAMILY = 4
+const MENU_MAX_LINES = 60
 
 /** Round cooldown before the same cluster may lead again. */
 const CLUSTER_COOLDOWN_MS = 30 * 60 * 1000
