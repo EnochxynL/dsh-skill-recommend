@@ -16,6 +16,7 @@
 
 import { buildMenu, createLlm, createRules, familyOf, humanizeTitle } from './semantic.js'
 import { embedClusters } from './embedding.js'
+import { lexicalClusters } from './lexical.js'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
@@ -291,13 +292,16 @@ async function buildPool(ctx, options) {
 
   const baseline = baselineSkills()
 
-  // Families come from embeddings when configured, otherwise from the prefix
-  // heuristic. A failed model load returns undefined and the prefix grouping
-  // takes over, so this choice never blocks a build.
-  const embeddingFamilies = options.cluster === 'embed'
-    ? await embedClusters(baseline, { model: options.embedModel })
-    : undefined
-  const clusters = embeddingFamilies ?? polisher.cluster(baseline)
+  // Families are chosen per build: embeddings when configured, otherwise the
+  // lexical backend, otherwise the prefix heuristic. Each step down is cheaper
+  // and less accurate; the prefix floor always works.
+  let clusters
+  if (options.cluster === 'embed') {
+    clusters = await embedClusters(baseline, { model: options.embedModel })
+  } else if (options.cluster === 'lexical') {
+    clusters = lexicalClusters(baseline)
+  }
+  if (clusters === undefined) clusters = polisher.cluster(baseline)
   const menu = buildMenu(baseline, clusters, MENU_PER_FAMILY, MENU_MAX_LINES)
   const candidates = await polisher.polish(ctx, selection, menu)
 
@@ -349,7 +353,7 @@ async function buildPool(ctx, options) {
 
   return {
     at: Date.now(),
-    signature: signatureOf(baseline),
+    signature: poolKey(options),
     backend: { polish: polisher.name, judge: judge.name },
     model: needsModel ? selection.provider + '/' + selection.model : null,
     catalogued: catalogue.visible,
@@ -357,6 +361,25 @@ async function buildPool(ctx, options) {
   }
 }
 
+/**
+ * Identity of a pool: which skills, and which backends produced them.
+ *
+ * Including the backend choices matters — a pool built with `embed` clustering
+ * and a model judge is not interchangeable with one built from prefixes, so a
+ * config change must invalidate it rather than silently reuse it.
+ *
+ * @param options - resolved backend choice.
+ * @returns a stable cache key.
+ */
+function poolKey(options) {
+  return [
+    signatureOf(baselineSkills()),
+    options.cluster,
+    options.embedModel,
+    options.polish,
+    options.judge,
+  ].join('|')
+}
 /** Directory holding the on-disk pool cache. */
 function poolCacheDir() {
   const home = process.env.DSH_HOME || join(homedir(), '.dsh')
@@ -378,10 +401,10 @@ function poolCacheFile(signature) {
  *
  * @returns nothing; sets `pool` when a valid cache exists.
  */
-async function hydratePool() {
+async function hydratePool(options) {
   if (pool !== undefined) return
   if (!catalogueReady()) return
-  const signature = signatureOf(baselineSkills())
+  const signature = poolKey(options)
   try {
     const raw = await readFile(poolCacheFile(signature), 'utf8')
     const saved = JSON.parse(raw)
@@ -409,7 +432,7 @@ async function persistPool(built) {
 function kickPool(ctx, options) {
   if (!catalogueReady()) return
   if (poolBuilding) return
-  const signature = signatureOf(baselineSkills())
+  const signature = poolKey(options)
   if (pool !== undefined && pool.signature === signature && Date.now() - pool.at < POOL_TTL_MS) return
   if (poolFailure !== undefined && Date.now() - poolFailure.at < FAILURE_TTL_MS) return
 
@@ -579,7 +602,7 @@ export async function apply(ctx, config = {}) {
   const options = {
     polish: config.polish === 'llm' ? 'llm' : 'rules',
     judge: config.judge === 'llm' ? 'llm' : 'rules',
-    cluster: config.cluster === 'embed' ? 'embed' : 'prefix',
+    cluster: config.cluster === 'embed' || config.cluster === 'lexical' ? config.cluster : 'prefix',
     embedModel: typeof config.embedModel === 'string' && config.embedModel.length > 0
       ? config.embedModel
       : 'Xenova/multilingual-e5-small',
@@ -595,7 +618,7 @@ export async function apply(ctx, config = {}) {
         .then(async () => {
           // A pool built by an earlier process costs nothing to reuse; only an
           // empty or stale cache falls through to a build.
-          await hydratePool()
+          await hydratePool(options)
           // Warm the pool while the user is still on the blank page.
           kickPool(ctx, options)
         })
@@ -641,7 +664,7 @@ export async function apply(ctx, config = {}) {
       const rebuild = url.searchParams.get('rebuild') === '1'
       const cursorParam = url.searchParams.get('cursor')
 
-      await hydratePool()
+      await hydratePool(options)
       const state = sessionState(sessionKey)
       state.cursor = cursorParam !== null && cursorParam !== '' && !Number.isNaN(Number(cursorParam))
         ? Math.max(0, Math.trunc(Number(cursorParam)))
@@ -657,7 +680,7 @@ export async function apply(ctx, config = {}) {
 
       const fresh = !rebuild
         && pool !== undefined
-        && pool.signature === signatureOf(baselineSkills())
+        && pool.signature === poolKey(options)
         && Date.now() - pool.at < POOL_TTL_MS
 
       if (!fresh) {

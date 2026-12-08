@@ -9,8 +9,12 @@
         # Set either back to `rules` to run without model balance.
         polish: llm
         judge: llm
-        # How families are formed: `prefix` (name before the first dash) or
-        # `embed` (local sentence embeddings, falling back to prefix).
-        cluster: embed
+        # How families are formed:
+        #   prefix  — name before the first dash; free but puts 147 of 202
+        #             skills in one bucket.
+        #   lexical — TF-IDF over the descriptions; 41 ms, no download, and
+        #             near-embedding balance on this catalogue.
+        #   embed   — local sentence embeddings; slowest, needs the model.
+        cluster: lexical
         # Model used by `cluster: embed`. Downloaded once on first use.
         embedModel: Xenova/multilingual-e5-small
