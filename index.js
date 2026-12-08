@@ -292,16 +292,16 @@ async function buildPool(ctx, options) {
 
   const baseline = baselineSkills()
 
-  // Families are chosen per build: embeddings when configured, otherwise the
-  // lexical backend, otherwise the prefix heuristic. Each step down is cheaper
-  // and less accurate; the prefix floor always works.
+  // Families are lexical by default and embedding-backed on request.
+  // Only an embedding-model failure reaches the lexical fallback; nothing
+  // needs to be installed for it.
   let clusters
   if (options.cluster === 'embed') {
     clusters = await embedClusters(baseline, { model: options.embedModel })
   } else if (options.cluster === 'lexical') {
     clusters = lexicalClusters(baseline)
   }
-  if (clusters === undefined) clusters = polisher.cluster(baseline)
+  if (clusters === undefined) clusters = lexicalClusters(baseline)
   const menu = buildMenu(baseline, clusters, MENU_PER_FAMILY, MENU_MAX_LINES)
   const candidates = await polisher.polish(ctx, selection, menu)
 
@@ -471,8 +471,7 @@ function kickPool(ctx, options) {
 function overlayCandidates() {
   const skills = overlaySkills()
   if (skills.length === 0) return []
-  const rules = createRules()
-  const clusters = rules.cluster(skills)
+  const clusters = lexicalClusters(skills)
   const menu = buildMenu(skills, clusters, MENU_PER_FAMILY, MENU_MAX_LINES)
   const rows = []
   for (const skill of menu) {
@@ -602,7 +601,7 @@ export async function apply(ctx, config = {}) {
   const options = {
     polish: config.polish === 'llm' ? 'llm' : 'rules',
     judge: config.judge === 'llm' ? 'llm' : 'rules',
-    cluster: config.cluster === 'embed' || config.cluster === 'lexical' ? config.cluster : 'prefix',
+    cluster: config.cluster === 'embed' ? 'embed' : 'lexical',
     embedModel: typeof config.embedModel === 'string' && config.embedModel.length > 0
       ? config.embedModel
       : 'Xenova/multilingual-e5-small',

@@ -25,11 +25,7 @@
 - [ ] **性能调研**（用户：性能不是功能缺陷，另行调研）
   现状：202 个 skill、菜单 45 行、18 条候选时，LLM #1 约 21–26 s、LLM #2 约 18–20 s，
   合计 41–44 s；非 LLM 部分 < 100 ms。候选方案见 `docs/DETAIL.md` 的「延迟」一节。
-- [ ] **分族算法改进**
-  现状是「名字第一个连字符之前」，属于前缀启发式。它把 `building-simulink-models`
-  和 `authoring-simulink-inputs` 拆成两族，反而削弱了跨族多样性。
-  可选：用 LLM #1 输出的 `cluster` 字段做硬约束（零额外成本）；或读 `manifest.yaml`
-  的 `toolkit` / `required-products`（更准，但要绕开注册表自己扫盘）。
+- [x] **分族算法改进** —— 已改为 `lexical`（TF-IDF + k-means）：簇规模 15–31，41 ms，零依赖；`prefix` 已删除
   注：SKILL.md 里 **没有** `tags` / `category` 字段，201 个 MATLAB skill 实测为 0，标签方案不可用。
 
 ## 0.1.2 — judge 可换模型

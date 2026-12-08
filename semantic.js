@@ -109,11 +109,6 @@ export function createRules() {
   return {
     name: 'rules',
 
-    cluster(skills) {
-      const map = new Map()
-      for (const skill of skills) map.set(skill.name, familyOf(skill.name))
-      return map
-    },
 
     /**
      * Turn menu rows into candidate tasks using their own descriptions.
@@ -266,13 +261,6 @@ export function createLlm(deps) {
   return {
     name: 'llm',
 
-    cluster(skills) {
-      // The constrained call is spent on proposing tasks, not on labelling them;
-      // prefix families stay good enough and cost nothing.
-      const map = new Map()
-      for (const skill of skills) map.set(skill.name, familyOf(skill.name))
-      return map
-    },
 
     async polish(ctx, selection, menu) {
       const text = await deps.complete(ctx, selection, {
