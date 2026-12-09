@@ -12,12 +12,12 @@
 //   想一想 — drop the pool and rebuild it. May spend a model call, so it is the
 //            only path that does.
 window.__ModuleLoader__.load({
-  id: '@local/dsh-skill-suggest',
+  id: '@local/dsh-skill-recommend',
   factory(require) {
     const React = require('react')
     const h = React.createElement
 
-    const ROUTE = '/skill-suggest/recommend'
+    const ROUTE = '/skill-recommend/recommend'
     const POLL_MS = 3000
     const MAX_POLLS = 24
 

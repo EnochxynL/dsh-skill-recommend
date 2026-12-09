@@ -1,6 +1,6 @@
 - insert:
-    - id: skill-suggest
-      name: '@local/dsh-skill-suggest'
+    - id: skill-recommend
+      name: '@local/dsh-skill-recommend'
       config:
         # Which semantic backend serves each phase:
         #   rules — no model, no network; titles come from the skill's own

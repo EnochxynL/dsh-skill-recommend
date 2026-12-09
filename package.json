@@ -1,40 +1,39 @@
 {
-    "name":  "@local/dsh-skill-suggest",
-    "version":  "0.1.0",
-    "private":  true,
-    "description":  "Suggest what to do today from the skills installed in this Harness.",
-    "type":  "module",
-    "exports":  {
-                    ".":  "./index.js",
-                    "./client":  "./client.js",
-                    "./locale/*.json":  "./locale/*.json",
-                    "./icon":  "./icon.svg"
-                },
-    "files":  [
-                  "index.js",
-                  "semantic.js",
-                  "embedding.js",
-                  "lexical.js",
-                  "client.js",
-                  "cordis.patch.yml",
-                  "locale/*.json",
-                  "docs",
-                  "icon.svg"
-              ],
-    "dsh":  {
-                "bundle":  {
-                               "patch":  "./cordis.patch.yml"
-                           },
-                "client":  {
-                               "platform":  "web",
-                               "immediately":  true,
-                               "inject":  [
-                                              "@deepseek-ai/dsh-client-ui-conversation"
-                                          ]
-                           }
-            },
-    "dependencies":  {
-                         "@huggingface/transformers":  "^4.3.2",
-                         "@deepseek-ai/schemastery":  "^3.19.0"
-                     }
+  "name": "@local/dsh-skill-recommend",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Suggest what to do today from the skills installed in this Harness.",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "semantic.js",
+    "embedding.js",
+    "lexical.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  },
+  "optionalDependencies": {
+    "@huggingface/transformers": "^4.3.2"
+  }
 }

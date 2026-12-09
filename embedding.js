@@ -31,7 +31,7 @@ let loadFailure
  */
 function modelCacheDir() {
   const home = process.env.DSH_HOME || join(homedir(), '.dsh')
-  return join(home, 'cache', 'skill-suggest-models')
+  return join(home, 'cache', 'skill-recommend-models')
 }
 
 /**
@@ -106,7 +106,7 @@ export async function embedClusters(skills, options) {
   try {
     extract = await getPipeline(options.model)
   } catch (error) {
-    console.log('[skill-suggest] embedding model unavailable, using prefixes:', String(error && error.message ? error.message : error))
+    console.log('[skill-recommend] embedding model unavailable, using prefixes:', String(error && error.message ? error.message : error))
     return undefined
   }
 
@@ -114,7 +114,7 @@ export async function embedClusters(skills, options) {
   try {
     output = await extract(texts, { pooling: 'mean', normalize: true, batch_size: 8 })
   } catch (error) {
-    console.log('[skill-suggest] embedding failed, using prefixes:', String(error && error.message ? error.message : error))
+    console.log('[skill-recommend] embedding failed, using prefixes:', String(error && error.message ? error.message : error))
     return undefined
   }
 

@@ -29,7 +29,7 @@
 两次模型调用约 40 秒，所以：
 
 - `agent/created` 时后台**预热**该会话的推荐（用户还在看空白页时就开跑）
-- `GET /skill-suggest/recommend?session=<id>` 立即返回 `202 {pending:true}`，客户端每 3 秒轮询
+- `GET /skill-recommend/recommend?session=<id>` 立即返回 `202 {pending:true}`，客户端每 3 秒轮询
 - 同一会话结果缓存 10 分钟
 
 ## 生命周期
@@ -58,9 +58,9 @@ dock 行是全宽的，卡片用 `max-width: var(--dsh-composer-card-max-width, 
 
 ## 接口
 
-- `GET /skill-suggest/skills` — 当前目录（agent 视角）
-- `GET /skill-suggest/recommend?session=<id>` — 推荐；`202` 表示生成中
-- `GET /skill-suggest/ping` — 路由连通性探针
+- `GET /skill-recommend/skills` — 当前目录（agent 视角）
+- `GET /skill-recommend/recommend?session=<id>` — 推荐；`202` 表示生成中
+- `GET /skill-recommend/ping` — 路由连通性探针
 
 ## 失败处理
 
@@ -120,7 +120,7 @@ config:
 - 首次响应 **23 ms**（池由预热构建）
 - 换一换 **14 ms**，连续三次结果互不重复
 
-接口：`GET /skill-suggest/recommend?session=<id>`，追加 `&shuffle=1` 即换一换。
+接口：`GET /skill-recommend/recommend?session=<id>`，追加 `&shuffle=1` 即换一换。
 ## 工作区与池的协作
 
 目录按来源分两类：
@@ -169,7 +169,7 @@ config:
 - 模型 `Xenova/multilingual-e5-small` q8：118 MB、384 维、MIT
 - 实测：首次加载含下载 **79.9 s**；模型缓存后单次 10 条 **1.07 s**；202 条建池全程 **20.9 s**
   （含两次 llm 调用）
-- 模型缓存在 `$DSH_HOME/cache/skill-suggest-models`
+- 模型缓存在 `$DSH_HOME/cache/skill-recommend-models`
 - 用 **k-means** 而不是余弦阈值：实测不相关短文本相似度也在 0.79 左右、相关在 0.92+
   （e5 有高基线），单一绝对阈值会把所有东西并成一簇。簇数取 `clamp(round(sqrt(n)), 4, 16)`
 - 加载或推理失败时**自动回退到前缀分族**，并在日志里说明原因
@@ -211,7 +211,7 @@ allowBuilds:
 
 ## 池缓存
 
-建好的池按目录签名写到 `$DSH_HOME/cache/skill-suggest/pool-<签名>.json`，重启后直接恢复，
+建好的池按目录签名写到 `$DSH_HOME/cache/skill-recommend/pool-<签名>.json`，重启后直接恢复，
 **不再重建**。实测重启后首次请求 **18 ms**，无任何模型调用。
 
 注意：签名里含 `:`，而 `:` 在 Windows 文件名中是备用数据流语法（会把 JSON 写进隐藏流、

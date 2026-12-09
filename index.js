@@ -1,5 +1,5 @@
 /**
- * Host half of the skill-suggest bundle.
+ * Host half of the skill-recommend bundle.
  *
  * Two stages, deliberately separated:
  *
@@ -24,16 +24,16 @@ import { homedir } from 'node:os'
 
 
 /** Global carrying the boot-time catalogue. */
-const GLOBAL_KEY = '__SKILL_SUGGEST_CATALOG__'
+const GLOBAL_KEY = '__SKILL_RECOMMEND_CATALOG__'
 
 /** Live catalogue. */
-const SKILLS_ROUTE = '/skill-suggest/skills'
+const SKILLS_ROUTE = '/skill-recommend/skills'
 
 /** Pool-backed recommendations for one Session. */
-const RECOMMEND_ROUTE = '/skill-suggest/recommend'
+const RECOMMEND_ROUTE = '/skill-recommend/recommend'
 
 /** Plain-handler dispatch probe. */
-const PING_ROUTE = '/skill-suggest/ping'
+const PING_ROUTE = '/skill-recommend/ping'
 
 /** How long a built pool is reused before the daily automatic refresh. */
 const POOL_TTL_MS = 24 * 60 * 60 * 1000
@@ -129,7 +129,7 @@ async function publishFrom(ctx, options, origin) {
       skills: visible.map(toRow),
     }
   } catch (error) {
-    console.log('[skill-suggest] read failed from', origin, String(error && error.message ? error.message : error))
+    console.log('[skill-recommend] read failed from', origin, String(error && error.message ? error.message : error))
     if (catalogue !== undefined) return
     catalogue = {
       complete: false,
@@ -383,7 +383,7 @@ function poolKey(options) {
 /** Directory holding the on-disk pool cache. */
 function poolCacheDir() {
   const home = process.env.DSH_HOME || join(homedir(), '.dsh')
-  return join(home, 'cache', 'skill-suggest')
+  return join(home, 'cache', 'skill-recommend')
 }
 
 /** One cache file per catalogue signature. */
@@ -412,7 +412,7 @@ async function hydratePool(options) {
     if (!(Date.now() - Number(saved.at) < POOL_TTL_MS)) return
     if (!Array.isArray(saved.scored) || saved.scored.length === 0) return
     pool = saved
-    console.log('[skill-suggest] pool restored from cache:', String(saved.scored.length), 'candidates')
+    console.log('[skill-recommend] pool restored from cache:', String(saved.scored.length), 'candidates')
   } catch {
     // No usable cache: the build path handles it.
   }
@@ -424,7 +424,7 @@ async function persistPool(built) {
     await mkdir(poolCacheDir(), { recursive: true })
     await writeFile(poolCacheFile(built.signature), JSON.stringify(built), 'utf8')
   } catch (error) {
-    console.log('[skill-suggest] pool cache write failed:', String(error && error.message ? error.message : error))
+    console.log('[skill-recommend] pool cache write failed:', String(error && error.message ? error.message : error))
   }
 }
 
@@ -441,7 +441,7 @@ function kickPool(ctx, options) {
     .then((built) => { pool = built; poolFailure = undefined; return persistPool(built) })
     .catch((error) => {
       const message = String(error && error.message ? error.message : error)
-      console.log('[skill-suggest] pool build failed:', message)
+      console.log('[skill-recommend] pool build failed:', message)
       poolFailure = { at: Date.now(), message }
     })
     .finally(() => { poolBuilding = false })
@@ -638,7 +638,7 @@ export async function apply(ctx, config = {}) {
           kickPool(ctx, options)
         })
         .catch((error) => {
-          console.log('[skill-suggest] agent read failed:', String(error && error.message ? error.message : error))
+          console.log('[skill-recommend] agent read failed:', String(error && error.message ? error.message : error))
         })
     }
     read()
