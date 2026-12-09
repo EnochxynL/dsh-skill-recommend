@@ -490,7 +490,22 @@ function overlayCandidates() {
   return rows
 }
 
-function selectFromPool(built, session, shuffle) {
+/**
+ * Pick rows from the pool.
+ *
+ * Eligibility uses the intrinsic score only. Novelty and cluster cooldown
+ * reorder the survivors but never remove them: folding "already shown" into
+ * survival made the pool shrink on every shuffle, because each round recorded
+ * what it had just shown and pushed those rows under the floor — a few shuffles
+ * later nothing was eligible and the card vanished. Browsing a pool must not
+ * consume it.
+ *
+ * @param built - the pool.
+ * @param session - per-Session state carrying the rotation cursor.
+ * @param shuffle - whether the caller asked for a different slice.
+ * @returns chosen rows, or a silent result when nothing passes on merit.
+ */
+export function selectFromPool(built, session, shuffle) {
   const now = Date.now()
   const shown = recentlyShown()
 
@@ -498,6 +513,9 @@ function selectFromPool(built, session, shuffle) {
   const pool = built.scored.concat(overlayCandidates())
 
   const eligible = pool
+    .filter((candidate) => candidate.verdict !== 'reject'
+      && candidate.score >= SILENCE_FLOOR
+      && (candidate.capability ?? 100) >= CAPABILITY_FLOOR)
     .map((candidate) => {
       let effective = candidate.score
       if (candidate.skills.some((name) => shown.has(name))) effective -= NOVELTY_PENALTY
@@ -505,8 +523,6 @@ function selectFromPool(built, session, shuffle) {
       if (last !== undefined && now - last < CLUSTER_COOLDOWN_MS) effective -= CLUSTER_COOLDOWN_PENALTY
       return { ...candidate, effective }
     })
-    .filter((candidate) => candidate.verdict !== 'reject' && candidate.effective >= SILENCE_FLOOR)
-    .filter((candidate) => (candidate.capability ?? 100) >= CAPABILITY_FLOOR)
     .sort((a, b) => b.effective - a.effective || a.title.localeCompare(b.title))
 
   if (eligible.length === 0) return { rows: [], silent: true }

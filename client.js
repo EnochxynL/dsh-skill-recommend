@@ -97,6 +97,8 @@ window.__ModuleLoader__.load({
       const [hovered, setHovered] = React.useState(null)
       const [state, setState] = React.useState({ phase: 'idle', data: null })
       const [busy, setBusy] = React.useState(false)
+      // Last payload that actually rendered rows, so a failed rebuild can fall back.
+      const lastGood = React.useRef(null)
 
       const query = React.useCallback((extra) => {
         const parts = []
@@ -112,7 +114,13 @@ window.__ModuleLoader__.load({
           try {
             const res = await fetch(ROUTE + query(extra), { headers: { accept: 'application/json' } })
             const body = await res.json()
-            if (body && body.ready === true) { setState({ phase: 'ready', data: body }); return }
+            if (body && body.ready === true) {
+              if (body.silent !== true && Array.isArray(body.recommendations) && body.recommendations.length > 0) {
+                lastGood.current = body
+              }
+              setState({ phase: 'ready', data: body })
+              return
+            }
             if (body && body.terminal === true) { setState({ phase: 'failed', data: null }); return }
             setState({ phase: 'pending', data: null })
           } catch (error) {
@@ -139,10 +147,14 @@ window.__ModuleLoader__.load({
           const next = (state.data && typeof state.data.offset === 'number' ? state.data.offset : 0) + 1
           const res = await fetch(ROUTE + query('cursor=' + String(next)), { headers: { accept: 'application/json' } })
           const body = await res.json()
-          if (body && body.ready === true) setState({ phase: 'ready', data: body })
-          else if (body && body.terminal === true) setState({ phase: 'failed', data: null })
+          // A shuffle may only ever replace rows with other rows. If the host
+          // answers "pending", "silent" or an error, keep what is on screen:
+          // pressing 换一换 must never make the card vanish.
+          const hasRows = body && body.ready === true && body.silent !== true
+            && Array.isArray(body.recommendations) && body.recommendations.length > 0
+          if (hasRows) setState({ phase: 'ready', data: body })
         } catch (error) {
-          // Keep the current rows; a failed reshuffle should not empty the card.
+          // Same rule on a network failure.
         } finally {
           setBusy(false)
         }
@@ -151,6 +163,7 @@ window.__ModuleLoader__.load({
       /** Think again: drop the pool and let the host rebuild it. */
       const rethink = React.useCallback(async () => {
         if (busy) return
+        const previous = lastGood.current
         setBusy(true)
         setState({ phase: 'pending', data: null })
         let cancelled = false
@@ -160,6 +173,9 @@ window.__ModuleLoader__.load({
         } finally {
           cancelled = true
           setBusy(false)
+          // A rebuild that fails or times out leaves the old rows rather than an
+          // empty card; the user asked for new suggestions, not for a blank page.
+          setState((prev) => (prev.phase === 'ready' ? prev : (previous === null ? prev : { phase: 'ready', data: previous })))
         }
       }, [busy, poll, query])
 
