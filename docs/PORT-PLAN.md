@@ -44,7 +44,7 @@ OBC：主动问「你是不是也喜欢 X」，三态 confirm/reject/defer，def
 OBC：推荐可收藏，进内容库稍后看。
 我们：推荐可「存起来」，出现在设置页或命令里。
 
-### 4. 时效三态
+### 4. 时效三态 — ✅ 已完成（门在，当前源不触发）
 
 OBC：fresh / review-hold / expired，只有 fresh 可展示。
 我们：为接入 search 源准备；skill 无时效概念，保持中性。

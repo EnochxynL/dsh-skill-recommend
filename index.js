@@ -22,6 +22,7 @@ import { scoreCandidates, selectRows } from './scoring.js'
 import { applySignal, decayProfile, emptyProfile, profileAdjustment, profileSummary } from './profile.js'
 import { answerProbe, chooseProbe, emptyProbes, probeAllowed } from './probe.js'
 import { emptyLibrary, removeFromLibrary, saveToLibrary } from './library.js'
+import { applyTemporalGate } from './temporal.js'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
@@ -368,6 +369,20 @@ async function buildPool(ctx, options) {
   // at repeating what it already knows. OpenBiliClaw grants the bonus only to
   // an explore lane and caps the lane by quota, which is what keeps the bonus
   // from swallowing the ranking.
+  // Temporal gate: a source that dates its candidates can have them age out.
+  // Applied before scoring so an expired row never enters the pool.
+  if (options.temporal === 'on') {
+    const now = Date.now()
+    for (let i = candidates.length - 1; i >= 0; i -= 1) {
+      const gate = applyTemporalGate(candidates[i], now)
+      if (gate.drop) {
+        candidates.splice(i, 1)
+        continue
+      }
+      if (gate.relevance !== candidates[i].relevance) candidates[i].relevance = gate.relevance
+    }
+  }
+
   // Profile adjustment: what this user picks up and pushes away shades relevance.
   for (const candidate of candidates) {
     const adjustment = profileAdjustment(profile, [candidate.cluster, ...(candidate.tags || [])])
@@ -814,6 +829,9 @@ export async function apply(ctx, config = {}) {
     judge: config.judge === 'llm' ? 'llm' : 'rules',
     cluster: config.cluster === 'embed' ? 'embed' : 'lexical',
     mnemonDir: typeof config.mnemonDir === 'string' ? config.mnemonDir : undefined,
+    // Temporal eligibility: drop candidates the source dates as stale. On by
+    // default; switch off to keep the pre-port behaviour.
+    temporal: config.temporal === 'off' ? 'off' : 'on',
     embedModel: typeof config.embedModel === 'string' && config.embedModel.length > 0
       ? config.embedModel
       : 'Xenova/multilingual-e5-small',

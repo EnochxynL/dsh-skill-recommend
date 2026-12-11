@@ -25,7 +25,8 @@
     "providers-mnemon.js",
     "profile.js",
     "probe.js",
-    "library.js"
+    "library.js",
+    "temporal.js"
   ],
   "dsh": {
     "bundle": {
