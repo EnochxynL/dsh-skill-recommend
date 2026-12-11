@@ -19,6 +19,7 @@ import { embedClusters } from './embedding.js'
 import { lexicalClusters } from './lexical.js'
 import { candidateFromSkill, createProviders } from './providers.js'
 import { scoreCandidates, selectRows } from './scoring.js'
+import { applySignal, decayProfile, emptyProfile, profileAdjustment, profileSummary } from './profile.js'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
@@ -60,6 +61,7 @@ const RECOMMEND_ROUTE = '/skill-recommend/recommend'
 /** Plain-handler dispatch probe. */
 const PING_ROUTE = '/skill-recommend/ping'
 const CONFIG_ROUTE = '/skill-recommend/config'
+const FEEDBACK_ROUTE = '/skill-recommend/feedback'
 
 /** How long a built pool is reused before the daily automatic refresh. */
 const POOL_TTL_MS = 24 * 60 * 60 * 1000
@@ -133,6 +135,9 @@ const recentRounds = []
  * forgets what a user saw three weeks ago, and then recommends it again.
  */
 let seenItems = {}
+
+/** Small user profile: what this user picks up and pushes away. */
+let profile = emptyProfile()
 
 /** Upper bound on the ledger; the oldest half is dropped when it overflows. */
 const SEEN_LIMIT = 5000
@@ -324,6 +329,7 @@ async function buildPool(ctx, options) {
   const providers = createProviders({
     getCatalogue: () => catalogue,
     getOptions: () => options,
+    getProfileSummary: () => profileSummary(profile),
     complete,
     resolveModel,
     reportMeta: (next) => { meta = { ...meta, ...next } },
@@ -352,6 +358,14 @@ async function buildPool(ctx, options) {
   // at repeating what it already knows. OpenBiliClaw grants the bonus only to
   // an explore lane and caps the lane by quota, which is what keeps the bonus
   // from swallowing the ranking.
+  // Profile adjustment: what this user picks up and pushes away shades relevance.
+  for (const candidate of candidates) {
+    const adjustment = profileAdjustment(profile, [candidate.cluster, ...(candidate.tags || [])])
+    if (adjustment !== 1) {
+      candidate.relevance = Math.min(1, Math.max(0, (candidate.relevance ?? 0.5) * adjustment))
+    }
+  }
+
   const unseen = candidates
     .filter((candidate) => seenItems[candidate.id] === undefined)
     .sort((a, b) => (b.relevance ?? 0) - (a.relevance ?? 0))
@@ -447,6 +461,32 @@ async function persistPool(built) {
 /** Path of the seen ledger. */
 function seenFile() {
   return join(poolCacheDir(), 'seen.json')
+}
+
+/** Path of the profile file. */
+function profileFile() {
+  return join(poolCacheDir(), 'profile.json')
+}
+
+/** Load the profile, if any. */
+async function loadProfile() {
+  try {
+    const raw = await readFile(profileFile(), 'utf8')
+    const parsed = JSON.parse(raw)
+    if (parsed && typeof parsed === 'object') profile = parsed
+  } catch {
+    // No profile yet.
+  }
+}
+
+/** Persist the profile. */
+async function persistProfile() {
+  try {
+    await mkdir(poolCacheDir(), { recursive: true })
+    await writeFile(profileFile(), JSON.stringify(profile), 'utf8')
+  } catch (error) {
+    console.log('[skill-recommend] profile write failed:', String(error && error.message ? error.message : error))
+  }
 }
 
 /**
@@ -569,7 +609,9 @@ export function selectFromPool(built, session, shuffle) {
   // Workspace overlay: cheap, so a workspace switch never rebuilds the pool.
   const pool = built.scored.concat(overlayCandidates().map(candidateFromSkill))
 
-  const eligible = pool.filter((candidate) => (candidate.meta?.capability ?? 100) >= CAPABILITY_FLOOR)
+  // Providers already drop tasks their skill cannot carry out; filtering again
+  // here would remove whole sources and let one provider fill the card.
+  const eligible = pool
   if (eligible.length === 0) return { rows: [], silent: true }
 
   // Order the whole window once with MMR, then page through it.
@@ -612,6 +654,7 @@ function toPayload(built, session, shuffle) {
     silent: outcome.silent,
     offset: session.offset,
     recommendations: outcome.rows.map((row) => ({
+      id: row.id,
       title: row.title,
       skill: row.meta?.skill || (row.meta?.skills?.[0] ?? ''),
       skills: row.meta?.skills || [],
@@ -706,12 +749,14 @@ export async function apply(ctx, config = {}) {
     polish: config.polish === 'llm' ? 'llm' : 'rules',
     judge: config.judge === 'llm' ? 'llm' : 'rules',
     cluster: config.cluster === 'embed' ? 'embed' : 'lexical',
+    mnemonDir: typeof config.mnemonDir === 'string' ? config.mnemonDir : undefined,
     embedModel: typeof config.embedModel === 'string' && config.embedModel.length > 0
       ? config.embedModel
       : 'Xenova/multilingual-e5-small',
   }
 
   await loadSeen()
+  await loadProfile()
   await publishFrom(ctx, { cwd: process.cwd() }, 'global')
 
   ctx.on('agent/created', (payload) => {
@@ -777,6 +822,30 @@ export async function apply(ctx, config = {}) {
             console.log('[skill-recommend] config save failed:', String(error && error.message ? error.message : error))
           })
       })
+    },
+  }))
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: FEEDBACK_ROUTE,
+    handler: async (req, res) => {
+      if (req.method !== 'POST') { res.writeHead(405); res.end(); return }
+      const body = await readJsonBody(req)
+      const id = typeof body.id === 'string' ? body.id : ''
+      const action = typeof body.action === 'string' ? body.action : ''
+      if (id.length === 0 || !['accept', 'save', 'skip', 'dismiss'].includes(action)) {
+        json(res, { ok: false, error: '需要 id 与 accept/save/skip/dismiss' }, 400)
+        return
+      }
+      const candidate = pool === undefined ? undefined : pool.scored.find((row) => row.id === id)
+      const topics = candidate === undefined
+        ? (Array.isArray(body.topics) ? body.topics.filter((t) => typeof t === 'string') : [])
+        : [candidate.cluster, ...(candidate.tags || [])]
+      if (topics.length === 0) { json(res, { ok: false, error: '找不到这条候选的主题' }, 404); return }
+      const now = Date.now()
+      for (const topic of topics) profile = applySignal(profile, action, topic, now)
+      await persistProfile()
+      json(res, { ok: true, profile: { interests: Object.keys(profile.interests), dislikes: Object.keys(profile.dislikes) } })
     },
   }))
 

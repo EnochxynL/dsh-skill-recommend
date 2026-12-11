@@ -30,7 +30,7 @@ window.__ModuleLoader__.load({
       return true
     }
 
-    function Row({ item, index, hovered, setHovered, onPick }) {
+    function Row({ item, index, hovered, setHovered, onPick, onDismiss }) {
       const active = hovered === index
       return h('button', {
         type: 'button',
@@ -66,6 +66,14 @@ window.__ModuleLoader__.load({
           },
         }, item.skill || 'skill'),
         h('span', { style: { flex: '1 1 auto', minWidth: 0 } }, item.title),
+        active && typeof onDismiss === 'function'
+          ? h('span', {
+            role: 'button',
+            title: '不感兴趣',
+            onClick: (event) => { event.stopPropagation(); onDismiss(item) },
+            style: { flex: 'none', fontSize: '11px', opacity: 0.6, padding: '0 4px', cursor: 'pointer' },
+          }, '不感兴趣')
+          : null,
       )
     }
 
@@ -185,7 +193,17 @@ window.__ModuleLoader__.load({
 
       const rows = state.phase === 'ready' && state.data ? state.data.recommendations.slice(0, 3) : []
 
+      const feedback = (item, action) => {
+        if (!item || typeof item.id !== 'string') return
+        void fetch('/skill-recommend/feedback', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ id: item.id, action, topics: [item.skill].filter(Boolean) }),
+        }).catch(() => {})
+      }
+
       const pick = (item) => {
+        feedback(item, 'accept')
         if (actions && typeof actions.setDraft === 'function') actions.setDraft(item.prompt)
       }
 
@@ -243,6 +261,7 @@ window.__ModuleLoader__.load({
             hovered,
             setHovered: (value) => setHovered(value),
             onPick: pick,
+            onDismiss: (item) => feedback(item, 'dismiss'),
           })),
         ),
       )

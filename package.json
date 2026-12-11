@@ -21,7 +21,9 @@
     "cordis.patch.yml",
     "locale/*.json",
     "docs",
-    "icon.svg"
+    "icon.svg",
+    "providers-mnemon.js",
+    "profile.js"
   ],
   "dsh": {
     "bundle": {

@@ -93,5 +93,12 @@ const mmrPool = [
 const picked = selectRows(mmrPool, { limit: 2 })
 check('mmr avoids near duplicate', picked.map((r) => r.id), ['x1', 'y'])
 
+// --- two sources must interleave, not run one after the other
+const twoSources = []
+for (let i = 0; i < 6; i += 1) twoSources.push({ id: 's' + i, cluster: 'c' + i, sourceKey: 'skills', tags: [], score: 0.9 - i * 0.01, title: 'skill ' + i, body: '' })
+for (let i = 0; i < 3; i += 1) twoSources.push({ id: 'm' + i, cluster: 'm' + i, sourceKey: 'mnemon', tags: [], score: 0.8 - i * 0.01, title: 'memory ' + i, body: '' })
+const mixed = selectRows(twoSources, { limit: 3 })
+check('mixed sources in first page', mixed.map((r) => r.sourceKey).sort().join(','), 'mnemon,skills,skills')
+
 console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILED`)
 process.exit(failures === 0 ? 0 : 1)

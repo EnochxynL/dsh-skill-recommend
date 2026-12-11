@@ -222,36 +222,42 @@ export function selectRows(scored, options = {}) {
     { clusters: false, sources: false, skills: false },
   ]
 
-  for (const pass of passes) {
-    const chosen = []
-    const usedClusters = new Set()
-    const usedSources = new Set()
-    const usedSkills = new Set()
+  // Relax one constraint level at a time, but keep what the stricter levels
+  // already chose. Restarting the selection at each level threw away the
+  // diverse picks and rebuilt the list from the highest scores, which is why a
+  // three-row card could come back as three rows from one source.
+  const chosen = []
+  const usedClusters = new Set()
+  const usedSources = new Set()
+  const usedSkills = new Set()
+  let level = 0
 
-    while (chosen.length < limit) {
-      let best = null
-      let bestValue = -Infinity
-      for (const candidate of scored) {
-        if (chosen.some((row) => row.id === candidate.id)) continue
-        if (pass.clusters && usedClusters.has(candidate.cluster)) continue
-        if (pass.sources && usedSources.has(candidate.sourceKey)) continue
-        if (pass.skills && (candidate.skills || []).some((name) => usedSkills.has(name))) continue
+  while (chosen.length < limit) {
+    const pass = passes[level]
+    let best = null
+    let bestValue = -Infinity
+    for (const candidate of scored) {
+      if (chosen.some((row) => row.id === candidate.id)) continue
+      if (pass.clusters && usedClusters.has(candidate.cluster)) continue
+      if (pass.sources && usedSources.has(candidate.sourceKey)) continue
+      if (pass.skills && (candidate.skills || []).some((name) => usedSkills.has(name))) continue
 
-        let overlap = 0
-        for (const row of chosen) overlap = Math.max(overlap, similarity(tokens(candidate), tokens(row)))
-        const value = alpha * candidate.score - beta * overlap
-        if (value > bestValue) { bestValue = value; best = candidate }
-      }
-      if (best === null) break
-      chosen.push(best)
-      usedClusters.add(best.cluster)
-      usedSources.add(best.sourceKey)
-      for (const name of best.skills || []) usedSkills.add(name)
+      let overlap = 0
+      for (const row of chosen) overlap = Math.max(overlap, similarity(tokens(candidate), tokens(row)))
+      const value = alpha * candidate.score - beta * overlap
+      if (value > bestValue) { bestValue = value; best = candidate }
     }
 
-    if (chosen.length >= limit) return chosen
-    // Remember the best partial pass in case every pass falls short.
-    if (pass === passes[passes.length - 1]) return chosen
+    if (best === null) {
+      if (level < passes.length - 1) { level += 1; continue }
+      break
+    }
+
+    chosen.push(best)
+    usedClusters.add(best.cluster)
+    usedSources.add(best.sourceKey)
+    for (const name of best.skills || []) usedSkills.add(name)
   }
-  return []
+
+  return chosen
 }

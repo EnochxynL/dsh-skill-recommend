@@ -17,6 +17,7 @@
 import { buildMenu, createLlm, createRules, familyOf } from './semantic.js'
 import { embedClusters } from './embedding.js'
 import { lexicalClusters } from './lexical.js'
+import { createMnemonProvider } from './providers-mnemon.js'
 
 /** How many skills per family enter the menu. */
 export const MENU_PER_FAMILY = 4
@@ -112,7 +113,8 @@ export function createSkillsProvider(deps) {
       if (clusters === undefined) clusters = lexicalClusters(baseline)
 
       const menu = buildMenu(baseline, clusters, MENU_PER_FAMILY, MENU_MAX_LINES)
-      const proposals = await polisher.polish(ctx, selection, menu)
+      const profileLine = typeof deps.getProfileSummary === 'function' ? deps.getProfileSummary() : ''
+      const proposals = await polisher.polish(ctx, selection, menu, profileLine)
 
       const hints = new Map()
       for (const skill of baseline) {
@@ -202,7 +204,7 @@ export function createPlannedProvider(id, title, reason) {
 export function createProviders(deps) {
   return [
     createSkillsProvider(deps),
-    createPlannedProvider('mnemon', '记忆里的待办', '尚未接入 Mnemon：需要记忆服务的查询接口'),
+    createMnemonProvider(deps),
     createPlannedProvider('search', '值得读的内容', '尚未接入 Free Search：需要搜索服务与配额'),
   ]
 }

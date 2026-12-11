@@ -115,7 +115,7 @@ export function createRules() {
      * A description is already a capability statement, usually imperative, so
      * it reads as a task without a model rewriting it.
      */
-    async polish(_ctx, _selection, menu) {
+    async polish(_ctx, _selection, menu, _profileLine) {
       return menu.map((skill) => {
         const text = skill.whenToUse || skill.description || ''
         return {
@@ -186,8 +186,10 @@ function menuLine(skill) {
 }
 
 /** Ask for candidate tasks over the catalogue. */
-function buildGeneratePrompt(menu) {
+function buildGeneratePrompt(menu, profileLine) {
+  const profileBlock = profileLine ? [profileLine, "", "Fit the suggestions to this: prefer what they pick up, avoid what they push away.", ""] : []
   return [
+    ...profileBlock,
     'The user has these skills available:',
     '',
     menu.map(menuLine).join('\n'),
@@ -262,10 +264,10 @@ export function createLlm(deps) {
     name: 'llm',
 
 
-    async polish(ctx, selection, menu) {
+    async polish(ctx, selection, menu, profileLine) {
       const text = await deps.complete(ctx, selection, {
         system: GENERATE_SYSTEM,
-        user: buildGeneratePrompt(menu),
+        user: buildGeneratePrompt(menu, profileLine),
         temperature: 0.7,
       })
       const parsed = parseObject(text)
