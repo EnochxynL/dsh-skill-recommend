@@ -26,7 +26,8 @@
     "profile.js",
     "probe.js",
     "library.js",
-    "temporal.js"
+    "temporal.js",
+    "decision.js"
   ],
   "dsh": {
     "bundle": {

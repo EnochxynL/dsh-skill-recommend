@@ -49,7 +49,7 @@ OBC：推荐可收藏，进内容库稍后看。
 OBC：fresh / review-hold / expired，只有 fresh 可展示。
 我们：为接入 search 源准备；skill 无时效概念，保持中性。
 
-### 5. typed 决策契约
+### 5. typed 决策契约 — ✅ 已完成（choice 已用于 probe 选题）
 
 OBC：Choice ≤255 选项 / Score 2–10 档 / Noul 二元。
 我们：当需要模型在候选间做组合判断时使用，避免自由文本解析。

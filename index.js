@@ -23,6 +23,7 @@ import { applySignal, decayProfile, emptyProfile, profileAdjustment, profileSumm
 import { answerProbe, chooseProbe, emptyProbes, probeAllowed } from './probe.js'
 import { emptyLibrary, removeFromLibrary, saveToLibrary } from './library.js'
 import { applyTemporalGate } from './temporal.js'
+import { choiceQuestion } from './decision.js'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
@@ -191,6 +192,7 @@ async function publishFrom(ctx, options, origin) {
 async function readAgentView(ctx, agent, signal) {
   const cwd = await ctx.workingDirectory.ensure(agent, signal)
   await publishFrom(ctx, { cwd, scope: agent, signal }, 'agent')
+  void rememberCwd(cwd)
 }
 
 /**
@@ -325,6 +327,24 @@ function recordRound(rows) {
  * @returns the pool.
  */
 /**
+ * Topics whose evidence is thin enough to be worth asking about.
+ *
+ * @param profile - user profile.
+ * @param probes - probe store.
+ * @param now - current time.
+ * @returns topic ids, most doubtful first.
+ */
+function ambiguousTopics(profile, probes, now) {
+  const topics = []
+  for (const [topic, entry] of Object.entries(profile.dislikes || {})) {
+    if (entry.weight >= 3 || entry.count > 1) continue
+    if (!probeAllowed(probes, topic, now)) continue
+    topics.push(topic)
+  }
+  return topics.sort((a, b) => (profile.dislikes[b].weight ?? 0) - (profile.dislikes[a].weight ?? 0))
+}
+
+/**
  * Build the pool: candidates from every available provider, scored.
  *
  * Providers own their data access and any model calls they need; the core only
@@ -403,9 +423,38 @@ async function buildPool(ctx, options) {
     seenIds: new Set(Object.keys(seenItems)),
   })
 
+  // Probe topic by typed choice, when enabled.
+  //
+  // The deterministic rule picks the heaviest ambiguous topic, which is fine
+  // but blind to phrasing. With 'model' the candidates are enumerated and the
+  // model may only answer with one of those ids — an answer outside the set is
+  // rejected, so a creative reply cannot invent a topic.
+  let probeTopic = null
+  if (options.probe === 'model') {
+    const ambiguous = ambiguousTopics(profile, probes, Date.now())
+    if (ambiguous.length >= 2) {
+      try {
+        const question = choiceQuestion(
+          'Which of these topics is most worth asking the user to settle right now?',
+          ambiguous.slice(0, 8).map((topic) => ({ id: topic, label: topic })),
+        )
+        const raw = await complete(ctx, selection, {
+          system: 'You choose one topic to clarify with the user.',
+          user: question.prompt(),
+          temperature: 0.3,
+        })
+        const parsed = question.parse(raw)
+        if (parsed.ok) probeTopic = parsed.id
+      } catch (error) {
+        console.log('[skill-recommend] probe choice failed:', String(error && error.message ? error.message : error))
+      }
+    }
+  }
+
   return {
     at: Date.now(),
     signature: poolKey(options),
+    probeTopic,
     backend: meta.backend,
     model: meta.model,
     providers: used,
@@ -480,6 +529,44 @@ async function persistPool(built) {
     await writeFile(poolCacheFile(built.signature), JSON.stringify(built), 'utf8')
   } catch (error) {
     console.log('[skill-recommend] pool cache write failed:', String(error && error.message ? error.message : error))
+  }
+}
+
+/** Path of the remembered workspace directory. */
+function cwdFile() {
+  return join(poolCacheDir(), 'cwd.txt')
+}
+
+/**
+ * Remember which directory the catalogue was read from.
+ *
+ * Saving a config restarts this plugin, and the restarted instance has no
+ * agent to read the agent-scoped catalogue from — without this it falls back to
+ * the global layer and the card reports "catalogue not ready" until a new
+ * session is created.
+ *
+ * @param cwd - workspace directory.
+ */
+async function rememberCwd(cwd) {
+  if (typeof cwd !== 'string' || cwd.length === 0) return
+  try {
+    await mkdir(poolCacheDir(), { recursive: true })
+    await writeFile(cwdFile(), cwd, 'utf8')
+  } catch {
+    // Remembering is best effort.
+  }
+}
+
+/**
+ * Read the remembered workspace directory.
+ * @returns the path, or undefined.
+ */
+async function recallCwd() {
+  try {
+    const value = (await readFile(cwdFile(), 'utf8')).trim()
+    return value.length > 0 ? value : undefined
+  } catch {
+    return undefined
   }
 }
 
@@ -729,7 +816,9 @@ function toPayload(built, session, shuffle) {
     pooled: built.scored.length,
     considered: built.scored.length,
     silent: outcome.silent,
-    probe: chooseProbe({ profile, probes, candidates: built.scored, now: Date.now() }),
+    probe: built.probeTopic === null || built.probeTopic === undefined
+      ? chooseProbe({ profile, probes, candidates: built.scored, now: Date.now() })
+      : { topic: built.probeTopic, question: '「' + built.probeTopic + '」这类，以后还要不要推？' },
     saved: library.items.length,
     offset: session.offset,
     recommendations: outcome.rows.map((row) => ({
@@ -798,6 +887,7 @@ const CONFIG_CHOICES = {
   polish: ['rules', 'llm'],
   judge: ['rules', 'llm'],
   cluster: ['lexical', 'embed'],
+  probe: ['auto', 'model'],
 }
 
 /**
@@ -832,6 +922,8 @@ export async function apply(ctx, config = {}) {
     // Temporal eligibility: drop candidates the source dates as stale. On by
     // default; switch off to keep the pre-port behaviour.
     temporal: config.temporal === 'off' ? 'off' : 'on',
+    // Probe topic selection: 'auto' (deterministic) or 'model' (typed choice).
+    probe: config.probe === 'model' ? 'model' : 'auto',
     embedModel: typeof config.embedModel === 'string' && config.embedModel.length > 0
       ? config.embedModel
       : 'Xenova/multilingual-e5-small',
@@ -841,7 +933,33 @@ export async function apply(ctx, config = {}) {
   await loadProfile()
   await loadProbes()
   await loadLibrary()
-  await publishFrom(ctx, { cwd: process.cwd() }, 'global')
+
+  // Recover the agent-scoped catalogue after a restart, so a settings save does
+  // not leave the card stuck on the global layer until the next new session.
+  // This must come after the boot read: that read publishes the global layer,
+  // and running recovery first would be overwritten by it.
+  const remembered = await recallCwd()
+  if (remembered !== undefined) {
+    try {
+      await publishFrom(ctx, { cwd: remembered }, 'agent')
+    } catch (error) {
+      console.log('[skill-recommend] catalogue recovery failed:', String(error && error.message ? error.message : error))
+    }
+  }
+  if (catalogue === undefined) await publishFrom(ctx, { cwd: process.cwd() }, 'global')
+
+  // Right after a restart the skill providers may still be registering, so the
+  // recovered read can come back nearly empty. Retry a couple of times; the
+  // catalogue only has to be right before the next pool build, not instantly.
+  if (remembered !== undefined && catalogue !== undefined && catalogue.visible < 20) {
+    for (const delay of [3000, 8000, 20000]) {
+      const timer = setTimeout(() => {
+        if (catalogue !== undefined && catalogue.visible >= 20) return
+        void publishFrom(ctx, { cwd: remembered }, 'agent')
+      }, delay)
+      ctx.effect(() => () => clearTimeout(timer))
+    }
+  }
 
   ctx.on('agent/created', (payload) => {
     const agent = payload && payload.agent
