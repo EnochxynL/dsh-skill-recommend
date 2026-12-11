@@ -30,7 +30,7 @@ window.__ModuleLoader__.load({
       return true
     }
 
-    function Row({ item, index, hovered, setHovered, onPick, onDismiss }) {
+    function Row({ item, index, hovered, setHovered, onPick, onDismiss, onSave }) {
       const active = hovered === index
       return h('button', {
         type: 'button',
@@ -66,6 +66,14 @@ window.__ModuleLoader__.load({
           },
         }, item.skill || 'skill'),
         h('span', { style: { flex: '1 1 auto', minWidth: 0 } }, item.title),
+        active && typeof onDismiss === 'function'
+          ? h('span', {
+            role: 'button',
+            title: '存起来',
+            onClick: (event) => { event.stopPropagation(); if (typeof onSave === 'function') onSave(item) },
+            style: { flex: 'none', fontSize: '11px', opacity: 0.6, padding: '0 4px', cursor: 'pointer' },
+          }, '存起来')
+          : null,
         active && typeof onDismiss === 'function'
           ? h('span', {
             role: 'button',
@@ -202,6 +210,17 @@ window.__ModuleLoader__.load({
         }).catch(() => {})
       }
 
+      const saveItem = (item) => {
+        if (!item || typeof item.id !== 'string') return
+        void fetch('/skill-recommend/library', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ id: item.id }),
+        }).then(() => {
+          setState((prev) => (prev.data === null ? prev : { ...prev, data: { ...prev.data, saved: (prev.data.saved || 0) + 1 } }))
+        }).catch(() => {})
+      }
+
       const answerProbe = (probe, answer) => {
         if (!probe || typeof probe.topic !== 'string') return
         void fetch('/skill-recommend/probe', {
@@ -304,6 +323,7 @@ window.__ModuleLoader__.load({
             setHovered: (value) => setHovered(value),
             onPick: pick,
             onDismiss: (item) => feedback(item, 'dismiss'),
+            onSave: saveItem,
           })),
         ),
       )
@@ -355,6 +375,7 @@ window.__ModuleLoader__.load({
      */
     function SettingsSection() {
       const [state, setState] = React.useState({ phase: 'loading', config: null, writable: false, note: '' })
+      const [saved, setSaved] = React.useState([])
 
       const load = React.useCallback(async () => {
         try {
@@ -366,7 +387,31 @@ window.__ModuleLoader__.load({
         }
       }, [])
 
+      const loadSaved = React.useCallback(async () => {
+        try {
+          const res = await fetch('/skill-recommend/library', { headers: { accept: 'application/json' } })
+          const body = await res.json()
+          setSaved(Array.isArray(body.items) ? body.items : [])
+        } catch (error) {
+          setSaved([])
+        }
+      }, [])
+
       React.useEffect(() => { void load() }, [load])
+      React.useEffect(() => { void loadSaved() }, [loadSaved])
+
+      const dropSaved = React.useCallback(async (id) => {
+        try {
+          await fetch('/skill-recommend/library', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ id, remove: true }),
+          })
+        } catch (error) {
+          // Leave the row in place; the next load will show the truth.
+        }
+        void loadSaved()
+      }, [loadSaved])
 
       const save = React.useCallback(async (field, value) => {
         setState((prev) => ({ ...prev, note: '保存中…' }))
@@ -456,6 +501,28 @@ window.__ModuleLoader__.load({
             style: { ...SELECT_STYLE, maxWidth: '360px' },
           }),
         ),
+        h('div', {
+          style: { paddingTop: '16px', fontSize: '12px', opacity: 0.7 },
+        }, saved.length === 0 ? '内容库为空：在卡片上把一条建议「存起来」，它会出现在这里。' : '内容库（' + saved.length + ' 件）'),
+        saved.map((item) => h('div', {
+          key: item.id,
+          style: {
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+            padding: '6px 0',
+            borderBottom: '1px solid var(--dsw-alias-border-subtle, rgba(127,127,127,0.12))',
+            fontSize: '12px',
+          },
+        },
+          h('span', { style: { flex: 'none', opacity: 0.6 } }, item.provider || ''),
+          h('span', { style: { flex: '1 1 auto', minWidth: 0 } }, item.title),
+          h('button', {
+            type: 'button',
+            onClick: () => { void dropSaved(item.id) },
+            style: { border: 'none', background: 'transparent', color: 'inherit', cursor: 'pointer', font: 'inherit', fontSize: '11px', opacity: 0.6 },
+          }, '删除'),
+        )),
         h('div', {
           style: { paddingTop: '10px', fontSize: '12px', minHeight: '18px', opacity: 0.75 },
         },

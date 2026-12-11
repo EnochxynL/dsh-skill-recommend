@@ -21,6 +21,7 @@ import { candidateFromSkill, createProviders } from './providers.js'
 import { scoreCandidates, selectRows } from './scoring.js'
 import { applySignal, decayProfile, emptyProfile, profileAdjustment, profileSummary } from './profile.js'
 import { answerProbe, chooseProbe, emptyProbes, probeAllowed } from './probe.js'
+import { emptyLibrary, removeFromLibrary, saveToLibrary } from './library.js'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
@@ -64,6 +65,7 @@ const PING_ROUTE = '/skill-recommend/ping'
 const CONFIG_ROUTE = '/skill-recommend/config'
 const FEEDBACK_ROUTE = '/skill-recommend/feedback'
 const PROBE_ROUTE = '/skill-recommend/probe'
+const LIBRARY_ROUTE = '/skill-recommend/library'
 
 /** How long a built pool is reused before the daily automatic refresh. */
 const POOL_TTL_MS = 24 * 60 * 60 * 1000
@@ -143,6 +145,9 @@ let profile = emptyProfile()
 
 /** Probe questions already asked, and their cooldowns. */
 let probes = emptyProbes()
+
+/** Saved suggestions. */
+let library = emptyLibrary()
 
 /** Upper bound on the ledger; the oldest half is dropped when it overflows. */
 const SEEN_LIMIT = 5000
@@ -500,6 +505,32 @@ async function loadProbes() {
   }
 }
 
+/** Path of the library file. */
+function libraryFile() {
+  return join(poolCacheDir(), 'library.json')
+}
+
+/** Load the library. */
+async function loadLibrary() {
+  try {
+    const raw = await readFile(libraryFile(), 'utf8')
+    const parsed = JSON.parse(raw)
+    if (parsed && Array.isArray(parsed.items)) library = parsed
+  } catch {
+    // No library yet.
+  }
+}
+
+/** Persist the library. */
+async function persistLibrary() {
+  try {
+    await mkdir(poolCacheDir(), { recursive: true })
+    await writeFile(libraryFile(), JSON.stringify(library), 'utf8')
+  } catch (error) {
+    console.log('[skill-recommend] library write failed:', String(error && error.message ? error.message : error))
+  }
+}
+
 /** Persist the probe store. */
 async function persistProbes() {
   try {
@@ -684,6 +715,7 @@ function toPayload(built, session, shuffle) {
     considered: built.scored.length,
     silent: outcome.silent,
     probe: chooseProbe({ profile, probes, candidates: built.scored, now: Date.now() }),
+    saved: library.items.length,
     offset: session.offset,
     recommendations: outcome.rows.map((row) => ({
       id: row.id,
@@ -790,6 +822,7 @@ export async function apply(ctx, config = {}) {
   await loadSeen()
   await loadProfile()
   await loadProbes()
+  await loadLibrary()
   await publishFrom(ctx, { cwd: process.cwd() }, 'global')
 
   ctx.on('agent/created', (payload) => {
@@ -901,6 +934,39 @@ export async function apply(ctx, config = {}) {
       await persistProbes()
       await persistProfile()
       json(res, { ok: true, state: probes.topics[topic] ? probes.topics[topic].state : null })
+    },
+  }))
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: LIBRARY_ROUTE,
+    handler: async (req, res) => {
+      if (req.method === 'GET') {
+        json(res, { items: library.items })
+        return
+      }
+      if (req.method !== 'POST') { res.writeHead(405); res.end(); return }
+      const body = await readJsonBody(req)
+      if (body.remove === true) {
+        library = removeFromLibrary(library, String(body.id || ''))
+        await persistLibrary()
+        json(res, { ok: true, saved: library.items.length })
+        return
+      }
+      const id = String(body.id || '')
+      const candidate = pool === undefined ? undefined : pool.scored.find((row) => row.id === id)
+      if (candidate === undefined) { json(res, { ok: false, error: '找不到这条候选' }, 404); return }
+      library = saveToLibrary(library, {
+        id: candidate.id,
+        title: candidate.title,
+        provider: candidate.provider,
+        prompt: candidate.prompt,
+        savedAt: Date.now(),
+      })
+      profile = applySignal(profile, 'save', candidate.cluster, Date.now())
+      await persistLibrary()
+      await persistProfile()
+      json(res, { ok: true, saved: library.items.length })
     },
   }))
 
