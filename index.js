@@ -538,17 +538,23 @@ export function selectFromPool(built, session, shuffle) {
   // One row per cluster, plus a maintenance seat when the pool offers one.
   const chosen = []
   const clusters = new Set()
+  // One row per skill as well: the model can propose two different tasks from
+  // the same skill, and showing both wastes a third of the card.
+  const usedSkills = new Set()
   const maintenance = rotated.find((candidate) => candidate.type === 'maintenance')
   if (maintenance !== undefined) {
     chosen.push(maintenance)
     clusters.add(maintenance.cluster)
+    for (const name of maintenance.skills || []) usedSkills.add(name)
   }
   for (const candidate of rotated) {
     if (chosen.length >= FINAL_COUNT) break
     if (chosen.includes(candidate)) continue
     if (clusters.has(candidate.cluster)) continue
+    if ((candidate.skills || []).some((name) => usedSkills.has(name))) continue
     chosen.push(candidate)
     clusters.add(candidate.cluster)
+    for (const name of candidate.skills || []) usedSkills.add(name)
   }
 
   return { rows: chosen.slice(0, FINAL_COUNT), silent: false }
