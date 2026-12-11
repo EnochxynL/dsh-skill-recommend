@@ -119,6 +119,31 @@ export async function loadDocuments(dir, limit = DOC_LIMIT) {
 }
 
 /**
+ * Pick documents for the prompt: mostly recent, with a spread from the rest.
+ *
+ * Taking only the newest N means early work — including memories backfilled
+ * from sessions that predate the memory plugin — never gets a chance to be
+ * proposed. Recent work is still favoured, but a few older documents are
+ * sampled evenly so long-running threads stay visible.
+ *
+ * @param dir - memory store directory.
+ * @param newest - how many of the most recent documents to include.
+ * @param spread - how many older documents to sample.
+ * @returns documents for the prompt.
+ */
+export async function selectDocuments(dir, newest = 7, spread = 3) {
+  const all = await loadDocuments(dir, 10000)
+  if (all.length <= newest) return all
+  const head = all.slice(0, newest)
+  const rest = all.slice(newest)
+  if (rest.length === 0) return head
+  const picked = []
+  const step = Math.max(1, Math.floor(rest.length / spread))
+  for (let i = 0; i < rest.length && picked.length < spread; i += step) picked.push(rest[i])
+  return head.concat(picked)
+}
+
+/**
  * Build the mnemon provider.
  *
  * @param deps - `{getOptions, complete}`.
@@ -138,7 +163,7 @@ export function createMnemonProvider(deps) {
 
     async fetch(ctx) {
       const options = deps.getOptions()
-      const docs = await loadDocuments(mnemonDir(options.mnemonDir), DOC_LIMIT)
+      const docs = await selectDocuments(mnemonDir(options.mnemonDir), 7, 3)
       if (docs.length === 0) return []
 
       const needsModel = options.polish === 'llm'
