@@ -345,6 +345,19 @@ async function buildPool(ctx, options) {
     }
   }
 
+  // Exploration quota: mark a tenth of the never-shown candidates as explore.
+  //
+  // Without this the serendipity dimension is dead weight — every candidate is
+  // "normal", the 0.20 weight never fires, and the card only ever gets better
+  // at repeating what it already knows. OpenBiliClaw grants the bonus only to
+  // an explore lane and caps the lane by quota, which is what keeps the bonus
+  // from swallowing the ranking.
+  const unseen = candidates
+    .filter((candidate) => seenItems[candidate.id] === undefined)
+    .sort((a, b) => (b.relevance ?? 0) - (a.relevance ?? 0))
+  const exploreQuota = Math.max(1, Math.ceil(candidates.length * 0.1))
+  for (const candidate of unseen.slice(0, exploreQuota)) candidate.lane = 'explore'
+
   const scored = scoreCandidates(candidates, {
     now: Date.now(),
     recentRounds: recentRounds.map((round) => [...round]),
