@@ -20,6 +20,7 @@ import { lexicalClusters } from './lexical.js'
 import { candidateFromSkill, createProviders } from './providers.js'
 import { scoreCandidates, selectRows } from './scoring.js'
 import { applySignal, decayProfile, emptyProfile, profileAdjustment, profileSummary } from './profile.js'
+import { answerProbe, chooseProbe, emptyProbes, probeAllowed } from './probe.js'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
@@ -62,6 +63,7 @@ const RECOMMEND_ROUTE = '/skill-recommend/recommend'
 const PING_ROUTE = '/skill-recommend/ping'
 const CONFIG_ROUTE = '/skill-recommend/config'
 const FEEDBACK_ROUTE = '/skill-recommend/feedback'
+const PROBE_ROUTE = '/skill-recommend/probe'
 
 /** How long a built pool is reused before the daily automatic refresh. */
 const POOL_TTL_MS = 24 * 60 * 60 * 1000
@@ -138,6 +140,9 @@ let seenItems = {}
 
 /** Small user profile: what this user picks up and pushes away. */
 let profile = emptyProfile()
+
+/** Probe questions already asked, and their cooldowns. */
+let probes = emptyProbes()
 
 /** Upper bound on the ledger; the oldest half is dropped when it overflows. */
 const SEEN_LIMIT = 5000
@@ -479,6 +484,32 @@ async function loadProfile() {
   }
 }
 
+/** Path of the probe store. */
+function probeFile() {
+  return join(poolCacheDir(), 'probes.json')
+}
+
+/** Load the probe store. */
+async function loadProbes() {
+  try {
+    const raw = await readFile(probeFile(), 'utf8')
+    const parsed = JSON.parse(raw)
+    if (parsed && typeof parsed.topics === 'object' && parsed.topics !== null) probes = parsed
+  } catch {
+    // No probes yet.
+  }
+}
+
+/** Persist the probe store. */
+async function persistProbes() {
+  try {
+    await mkdir(poolCacheDir(), { recursive: true })
+    await writeFile(probeFile(), JSON.stringify(probes), 'utf8')
+  } catch (error) {
+    console.log('[skill-recommend] probe write failed:', String(error && error.message ? error.message : error))
+  }
+}
+
 /** Persist the profile. */
 async function persistProfile() {
   try {
@@ -652,6 +683,7 @@ function toPayload(built, session, shuffle) {
     pooled: built.scored.length,
     considered: built.scored.length,
     silent: outcome.silent,
+    probe: chooseProbe({ profile, probes, candidates: built.scored, now: Date.now() }),
     offset: session.offset,
     recommendations: outcome.rows.map((row) => ({
       id: row.id,
@@ -757,6 +789,7 @@ export async function apply(ctx, config = {}) {
 
   await loadSeen()
   await loadProfile()
+  await loadProbes()
   await publishFrom(ctx, { cwd: process.cwd() }, 'global')
 
   ctx.on('agent/created', (payload) => {
@@ -846,6 +879,28 @@ export async function apply(ctx, config = {}) {
       for (const topic of topics) profile = applySignal(profile, action, topic, now)
       await persistProfile()
       json(res, { ok: true, profile: { interests: Object.keys(profile.interests), dislikes: Object.keys(profile.dislikes) } })
+    },
+  }))
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: PROBE_ROUTE,
+    handler: async (req, res) => {
+      if (req.method !== 'POST') { res.writeHead(405); res.end(); return }
+      const body = await readJsonBody(req)
+      const topic = typeof body.topic === 'string' ? body.topic : ''
+      const answer = typeof body.answer === 'string' ? body.answer : ''
+      if (topic.length === 0 || !['confirm', 'reject', 'defer'].includes(answer)) {
+        json(res, { ok: false, error: '需要 topic 与 confirm/reject/defer' }, 400)
+        return
+      }
+      const now = Date.now()
+      probes = answerProbe(probes, topic, answer, now)
+      if (answer === 'confirm') profile = applySignal(profile, 'accept', topic, now)
+      else if (answer === 'reject') profile = applySignal(profile, 'dismiss', topic, now)
+      await persistProbes()
+      await persistProfile()
+      json(res, { ok: true, state: probes.topics[topic] ? probes.topics[topic].state : null })
     },
   }))
 

@@ -202,6 +202,17 @@ window.__ModuleLoader__.load({
         }).catch(() => {})
       }
 
+      const answerProbe = (probe, answer) => {
+        if (!probe || typeof probe.topic !== 'string') return
+        void fetch('/skill-recommend/probe', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ topic: probe.topic, answer }),
+        }).then(() => {
+          setState((prev) => (prev.data === null ? prev : { ...prev, data: { ...prev.data, probe: null } }))
+        }).catch(() => {})
+      }
+
       const pick = (item) => {
         feedback(item, 'accept')
         if (actions && typeof actions.setDraft === 'function') actions.setDraft(item.prompt)
@@ -254,6 +265,37 @@ window.__ModuleLoader__.load({
               )
               : null,
           ),
+          state.phase === 'ready' && state.data && state.data.probe
+            ? h('div', {
+              style: {
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+                padding: '4px 10px 8px',
+                fontSize: '12px',
+                color: 'var(--dsw-alias-text-secondary, inherit)',
+                borderBottom: '1px dashed var(--dsw-alias-border-subtle, rgba(127,127,127,0.18))',
+                marginBottom: '4px',
+              },
+            },
+              h('span', { style: { flex: '1 1 auto', minWidth: 0 } }, state.data.probe.question),
+              ['confirm', 'reject', 'defer'].map((answer) => h('button', {
+                key: answer,
+                type: 'button',
+                onClick: () => answerProbe(state.data.probe, answer),
+                style: {
+                  border: 'none',
+                  background: 'transparent',
+                  color: 'inherit',
+                  cursor: 'pointer',
+                  font: 'inherit',
+                  fontSize: '12px',
+                  padding: '0 4px',
+                  opacity: 0.85,
+                },
+              }, answer === 'confirm' ? '要' : answer === 'reject' ? '不要' : '以后再说')),
+            )
+            : null,
           rows.map((item, i) => h(Row, {
             key: (item.skill || '') + '|' + item.title,
             item,

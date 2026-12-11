@@ -23,7 +23,8 @@
     "docs",
     "icon.svg",
     "providers-mnemon.js",
-    "profile.js"
+    "profile.js",
+    "probe.js"
   ],
   "dsh": {
     "bundle": {
