@@ -20,6 +20,29 @@ import { lexicalClusters } from './lexical.js'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
+import z from '@deepseek-ai/schemastery'
+
+/**
+ * Editable configuration.
+ *
+ * Declaring this schema is what makes the row's config validatable and lets the
+ * Settings section show the same fields the host reads. Saving goes through the
+ * config editor, never by rewriting the profile patch by hand.
+ */
+export const Config = z.object({
+  polish: z.string().default('rules').description(
+    '生成候选：rules（不调用模型）或 llm（每次建池调用一次）。',
+  ),
+  judge: z.string().default('rules').description(
+    '独立打分：rules（关键词信号）或 llm（第二次模型调用）。',
+  ),
+  cluster: z.string().default('lexical').description(
+    '分族方式：lexical（TF-IDF，无需下载）或 embed（本地句向量模型）。',
+  ),
+  embedModel: z.string().default('Xenova/multilingual-e5-small').description(
+    'cluster 为 embed 时使用的 Hugging Face 模型。',
+  ),
+})
 
 
 
@@ -34,6 +57,7 @@ const RECOMMEND_ROUTE = '/skill-recommend/recommend'
 
 /** Plain-handler dispatch probe. */
 const PING_ROUTE = '/skill-recommend/ping'
+const CONFIG_ROUTE = '/skill-recommend/config'
 
 /** How long a built pool is reused before the daily automatic refresh. */
 const POOL_TTL_MS = 24 * 60 * 60 * 1000
@@ -615,6 +639,52 @@ function json(res, body, status = 200) {
 }
 
 /**
+ * Read a small JSON request body.
+ * @param req - the HTTP request.
+ * @returns the parsed object, or an empty object when unreadable.
+ */
+async function readJsonBody(req) {
+  const chunks = []
+  let size = 0
+  for await (const chunk of req) {
+    size += chunk.length
+    if (size > 16384) return {}
+    chunks.push(chunk)
+  }
+  try {
+    const value = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+    return value !== null && typeof value === 'object' ? value : {}
+  } catch {
+    return {}
+  }
+}
+
+/** Values the Settings section may write. */
+const CONFIG_CHOICES = {
+  polish: ['rules', 'llm'],
+  judge: ['rules', 'llm'],
+  cluster: ['lexical', 'embed'],
+}
+
+/**
+ * Validate one requested config change.
+ * @param body - `{ field, value }` from the client.
+ * @returns `{ value }` to merge, or `{ error }`.
+ */
+function sanitizeConfigChange(body) {
+  const field = typeof body.field === 'string' ? body.field : ''
+  const raw = typeof body.value === 'string' ? body.value.trim() : ''
+  if (field === 'embedModel') {
+    if (raw.length === 0 || raw.length > 200) return { error: '模型 ID 不能为空，且不超过 200 字符' }
+    return { value: { embedModel: raw } }
+  }
+  const allowed = CONFIG_CHOICES[field]
+  if (allowed === undefined) return { error: '未知配置项：' + field }
+  if (!allowed.includes(raw)) return { error: field + ' 只能是 ' + allowed.join(' / ') }
+  return { value: { [field]: raw } }
+}
+
+/**
  * @param ctx - plugin context.
  * @param config - `polish` and `judge` choose a semantic backend each; both
  *   default to `rules`, which needs no model.
@@ -660,6 +730,41 @@ export async function apply(ctx, config = {}) {
     kind: 'exact',
     path: PING_ROUTE,
     handler: (req, res) => { res.writeHead(200, { 'content-type': 'text/plain' }); res.end('pong') },
+  }))
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: CONFIG_ROUTE,
+    handler: async (req, res) => {
+      if (req.method === 'GET') {
+        json(res, {
+          config: options,
+          writable: ctx.get('configEditor') !== undefined && ctx.fiber.entry !== undefined,
+        })
+        return
+      }
+      if (req.method !== 'POST') { res.writeHead(405); res.end(); return }
+
+      const change = sanitizeConfigChange(await readJsonBody(req))
+      if (change.error !== undefined) { json(res, { ok: false, error: change.error }, 400); return }
+
+      const editor = ctx.get('configEditor')
+      const entry = ctx.fiber.entry
+      if (editor === undefined || entry === undefined) {
+        json(res, { ok: false, error: '当前 profile 不支持保存配置' }, 501)
+        return
+      }
+
+      // Answer before writing: the editor restarts this plugin so `apply` can
+      // rebuild its state, and that restart would cut an in-flight response.
+      json(res, { ok: true, saved: change.value })
+      setImmediate(() => {
+        void editor.edit(entry, (current) => ({ ...current, ...change.value }))
+          .catch((error) => {
+            console.log('[skill-recommend] config save failed:', String(error && error.message ? error.message : error))
+          })
+      })
+    },
   }))
 
   ctx.effect(() => ctx.webServer.register({

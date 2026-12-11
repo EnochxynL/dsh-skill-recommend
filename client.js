@@ -248,12 +248,197 @@ window.__ModuleLoader__.load({
       )
     }
 
+    const CONFIG_ROUTE = '/skill-recommend/config'
+
+    /** One labelled row in the settings form. */
+    function Field({ label, hint, children }) {
+      return h('label', {
+        style: {
+          display: 'grid',
+          gridTemplateColumns: '150px 1fr',
+          alignItems: 'center',
+          gap: '12px',
+          padding: '10px 0',
+          borderBottom: '1px solid var(--dsw-alias-border-subtle, rgba(127,127,127,0.18))',
+        },
+      },
+        h('span', { style: { display: 'flex', flexDirection: 'column', gap: '2px' } },
+          h('span', { style: { fontSize: '13px' } }, label),
+          hint ? h('span', {
+            style: { fontSize: '11px', opacity: 0.65, lineHeight: '15px' },
+          }, hint) : null,
+        ),
+        children,
+      )
+    }
+
+    const SELECT_STYLE = {
+      width: '100%',
+      maxWidth: '260px',
+      padding: '6px 8px',
+      borderRadius: '8px',
+      border: '1px solid var(--dsw-alias-border-subtle, rgba(127,127,127,0.3))',
+      background: 'var(--dsw-alias-bg-secondary, transparent)',
+      color: 'inherit',
+      font: 'inherit',
+      fontSize: '13px',
+    }
+
+    /**
+     * Settings section: the four backend switches.
+     *
+     * Writes go through the host's config editor, which restarts the plugin so
+     * `apply` rebuilds its state. Because the restart can race the request, the
+     * form re-reads the effective config a moment after saving instead of
+     * trusting the reply.
+     */
+    function SettingsSection() {
+      const [state, setState] = React.useState({ phase: 'loading', config: null, writable: false, note: '' })
+
+      const load = React.useCallback(async () => {
+        try {
+          const res = await fetch(CONFIG_ROUTE, { headers: { accept: 'application/json' } })
+          const body = await res.json()
+          setState({ phase: 'ready', config: body.config || null, writable: body.writable === true, note: '' })
+        } catch (error) {
+          setState({ phase: 'error', config: null, writable: false, note: '读取配置失败' })
+        }
+      }, [])
+
+      React.useEffect(() => { void load() }, [load])
+
+      const save = React.useCallback(async (field, value) => {
+        setState((prev) => ({ ...prev, note: '保存中…' }))
+        try {
+          const res = await fetch(CONFIG_ROUTE, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            body: JSON.stringify({ field, value }),
+          })
+          const body = await res.json()
+          if (!body.ok) {
+            setState((prev) => ({ ...prev, note: '保存失败：' + String(body.error || '未知原因') }))
+            return
+          }
+          // The plugin restarts to apply the change; read back what took effect.
+          await new Promise((resolve) => setTimeout(resolve, 1400))
+          const after = await fetch(CONFIG_ROUTE, { headers: { accept: 'application/json' } })
+          const data = await after.json()
+          const applied = data.config && data.config[field] === value
+          setState({
+            phase: 'ready',
+            config: data.config || null,
+            writable: data.writable === true,
+            note: applied ? '已生效' : '已保存，但未生效——可能被更高层配置覆盖',
+          })
+        } catch (error) {
+          setState((prev) => ({ ...prev, note: '保存失败：网络错误' }))
+        }
+      }, [])
+
+      if (state.phase === 'loading') {
+        return h('div', { style: { padding: '16px 0', fontSize: '13px', opacity: 0.7 } }, '正在读取配置…')
+      }
+      if (state.phase === 'error') {
+        return h('div', { style: { padding: '16px 0', fontSize: '13px', opacity: 0.8 } }, state.note)
+      }
+
+      const config = state.config || {}
+      const disabled = !state.writable
+
+      return h('div', { style: { maxWidth: '720px' } },
+        h('div', {
+          style: { fontSize: '12px', opacity: 0.7, lineHeight: '18px', paddingBottom: '4px' },
+        }, '这些开关决定推荐卡片的生成方式。改动会重启插件并丢弃已建好的候选池，下次打开空白对话时按新配置重建。'),
+        h(Field, { label: '生成候选', hint: 'rules 不调用模型；llm 每次建池调用一次' },
+          h('select', {
+            value: config.polish || 'rules',
+            disabled,
+            onChange: (event) => { void save('polish', event.target.value) },
+            style: SELECT_STYLE,
+          },
+            h('option', { value: 'rules' }, 'rules'),
+            h('option', { value: 'llm' }, 'llm'),
+          ),
+        ),
+        h(Field, { label: '独立打分', hint: '与生成分开的第二次调用，用来挑掉不合格的任务' },
+          h('select', {
+            value: config.judge || 'rules',
+            disabled,
+            onChange: (event) => { void save('judge', event.target.value) },
+            style: SELECT_STYLE,
+          },
+            h('option', { value: 'rules' }, 'rules'),
+            h('option', { value: 'llm' }, 'llm'),
+          ),
+        ),
+        h(Field, { label: '分族方式', hint: 'lexical 零依赖；embed 需要下载模型' },
+          h('select', {
+            value: config.cluster || 'lexical',
+            disabled,
+            onChange: (event) => { void save('cluster', event.target.value) },
+            style: SELECT_STYLE,
+          },
+            h('option', { value: 'lexical' }, 'lexical'),
+            h('option', { value: 'embed' }, 'embed'),
+          ),
+        ),
+        h(Field, { label: '嵌入模型', hint: '仅当分族方式为 embed 时使用' },
+          h('input', {
+            type: 'text',
+            defaultValue: config.embedModel || '',
+            disabled,
+            onBlur: (event) => {
+              const next = event.target.value.trim()
+              if (next.length > 0 && next !== config.embedModel) void save('embedModel', next)
+            },
+            style: { ...SELECT_STYLE, maxWidth: '360px' },
+          }),
+        ),
+        h('div', {
+          style: { paddingTop: '10px', fontSize: '12px', minHeight: '18px', opacity: 0.75 },
+        },
+          state.note || (disabled ? '当前 profile 不允许写入配置' : ''),
+        ),
+      )
+    }
+
+    /** Small icon shown beside the section in the settings list. */
+    function SettingsIcon(props) {
+      const size = props && typeof props.size === 'number' && props.size > 0 ? props.size : 16
+      return h('span', {
+        style: { display: 'inline-flex', width: size + 'px', height: size + 'px', alignItems: 'center', justifyContent: 'center' },
+        dangerouslySetInnerHTML: {
+          __html: '<svg viewBox="0 0 16 16" width="100%" height="100%" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.2l1.1 1.9 2.2.5 1.4-1.4 1.2 1.2-1.4 1.4.5 2.2 1.9 1.1-1.9 1.1-.5 2.2 1.4 1.4-1.2 1.2-1.4-1.4-2.2.5L8 15.8l-1.1-1.9-2.2-.5-1.4 1.4-1.2-1.2 1.4-1.4-.5-2.2L1.1 8.9 3 7.8l.5-2.2L2.1 4.2l1.2-1.2 1.4 1.4 2.2-.5z"/></svg>',
+        },
+      })
+    }
+
     return {
       inject: ['slots'],
       apply(ctx) {
         ctx.slots.inject('conversation.input.dock', () => ctx.slots.register(
           { name: 'conversation.input.dock', id: 'ss-suggest', order: 50, label: 'Skill suggestions' },
           SuggestCard,
+        ))
+        ctx.slots.inject('settings.section', () => ctx.slots.register(
+          {
+            name: 'settings.section',
+            id: 'dsh-skill-recommend',
+            order: 240,
+            label: () => '技能推荐',
+            inject: () => ({}),
+          },
+          SettingsSection,
+        ))
+        ctx.slots.inject('settings.section.icon', () => ctx.slots.register(
+          {
+            name: 'settings.section.icon',
+            id: 'dsh-skill-recommend',
+            order: 240,
+            inject: () => ({}),
+          },
+          SettingsIcon,
         ))
       },
     }

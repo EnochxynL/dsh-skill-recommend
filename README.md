@@ -51,7 +51,7 @@
 git clone https://github.com/EnochxynL/dsh-skill-recommend.git
 cd dsh-skill-recommend
 
-# 安装它自己的依赖（link 方式安装不会自动装依赖，可选）
+# 安装依赖（必须：本地 link 安装不会装依赖）
 pnpm install
 
 # 装进你的 profile
@@ -60,22 +60,28 @@ dsh plugin add .
 
 然后**重启 DSH**。宿主代码在进程启动时加载。
 
-> `pnpm install` 只是为了可选的本地嵌入分族（`cluster: embed`）。默认走 `lexical`，
-> 不装也能完整运行。
+> `pnpm install` 是必需的：配置 schema 依赖 `@deepseek-ai/schemastery`，缺了插件无法加载。
+> `@huggingface/transformers`（118 MB）是可选依赖，只有 `cluster: embed` 才用得到。
 
 ---
 
 ## 配置
 
-改 `cordis.patch.yml` 里的 `config`：
+设置 → **技能推荐**：
 
-```yaml
-polish: llm        # rules | llm   生成候选
-judge: llm         # rules | llm   独立打分
-cluster: lexical   # lexical | embed   分族方式
-```
+![设置](docs/settings.png)
 
-任一项改回 `rules` / 用 `lexical`，就能在不消耗模型额度的前提下运行。
+四个开关即时生效，保存后插件会重启并按新配置重建候选池：
+
+| 字段 | 取值 | 说明 |
+|---|---|---|
+| 生成候选 | `rules` / `llm` | rules 不调用模型；llm 每次建池调用一次 |
+| 独立打分 | `rules` / `llm` | 与生成分开的第二次调用 |
+| 分族方式 | `lexical` / `embed` | lexical 零依赖；embed 需下载模型 |
+| 嵌入模型 | 模型 ID | 仅 `embed` 时使用 |
+
+写入走 DSH 的 `configEditor`，落在 profile 的 `cordis.patch.yml` 里，不会动插件包本身。
+也可以直接改配置文件的 `config` 段，效果相同。
 
 ### 分族方式
 
