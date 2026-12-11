@@ -17,6 +17,8 @@
 import { buildMenu, createLlm, createRules, familyOf, humanizeTitle } from './semantic.js'
 import { embedClusters } from './embedding.js'
 import { lexicalClusters } from './lexical.js'
+import { candidateFromSkill, createProviders } from './providers.js'
+import { scoreCandidates, selectRows } from './scoring.js'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
@@ -65,8 +67,6 @@ const POOL_TTL_MS = 24 * 60 * 60 * 1000
 /** How long a failed pool build is remembered, so polling cannot retry-storm. */
 const FAILURE_TTL_MS = 60 * 1000
 
-/** Below this judged score nothing is worth showing. */
-const SILENCE_FLOOR = 40
 
 /** A task scoring under this on "could the skill do it" is dropped outright. */
 const CAPABILITY_FLOOR = 45
@@ -84,15 +84,10 @@ const GLOBAL_FLOOR_FOR_GENERATION = 20
 const MENU_PER_FAMILY = 4
 const MENU_MAX_LINES = 60
 
-/** Round cooldown before the same cluster may lead again. */
-const CLUSTER_COOLDOWN_MS = 30 * 60 * 1000
 
 /** How many recent rounds count as "already shown". */
 const RECENT_ROUNDS = 3
 
-/** Penalties applied at selection time, not baked into the pool. */
-const NOVELTY_PENALTY = 25
-const CLUSTER_COOLDOWN_PENALTY = 12
 
 /** Services this plugin needs before it can activate. */
 export const inject = ['skills', 'webServer', 'workingDirectory', 'llm']
@@ -128,11 +123,20 @@ let poolBuilding = false
 /** Per-Session selection cursor. */
 const sessions = new Map()
 
-/** Skill names shown in recent rounds. */
+/** Candidate ids shown in recent rounds. */
 const recentRounds = []
 
-/** Cluster label → timestamp it last led a round. */
-const clusterLastUsed = new Map()
+/**
+ * Permanent ledger of everything ever shown, id → first-shown timestamp.
+ *
+ * Deliberately a ledger rather than a scan of recent events: a time window
+ * forgets what a user saw three weeks ago, and then recommends it again.
+ */
+let seenItems = {}
+
+/** Upper bound on the ledger; the oldest half is dropped when it overflows. */
+const SEEN_LIMIT = 5000
+
 
 /**
  * Read one view of the registry and adopt it as the catalogue.
@@ -282,18 +286,16 @@ async function complete(ctx, selection, request) {
 }
 
 /** Skill names shown recently, across Sessions. */
-function recentlyShown() {
-  const set = new Set()
-  for (const round of recentRounds) for (const name of round) set.add(name)
-  return set
-}
 
 /** Remember a round so the next selection prefers something new. */
 function recordRound(rows) {
-  recentRounds.push(new Set(rows.flatMap((row) => row.skills)))
+  recentRounds.push(new Set(rows.map((row) => row.id)))
   while (recentRounds.length > RECENT_ROUNDS) recentRounds.shift()
   const now = Date.now()
-  for (const row of rows) clusterLastUsed.set(row.cluster, now)
+  for (const row of rows) {
+    seenItems[row.id] = now
+  }
+  void persistSeen()
 }
 
 /**
@@ -306,81 +308,56 @@ function recordRound(rows) {
  * @param options - backend choice.
  * @returns the pool.
  */
+/**
+ * Build the pool: candidates from every available provider, scored.
+ *
+ * Providers own their data access and any model calls they need; the core only
+ * scores and selects. A provider that fails contributes nothing and does not
+ * fail the build, so one broken source cannot empty the card.
+ *
+ * @param ctx - plugin context.
+ * @param options - resolved backend choices.
+ * @returns the pool.
+ */
 async function buildPool(ctx, options) {
-  const rules = createRules()
-  const llm = createLlm({ complete })
-  const polisher = options.polish === 'llm' ? llm : rules
-  const judge = options.judge === 'llm' ? llm : rules
-  const needsModel = options.polish === 'llm' || options.judge === 'llm'
-  const selection = needsModel ? await resolveModel(ctx) : { provider: '', model: '' }
+  let meta = { backend: { polish: options.polish, judge: options.judge }, model: null }
+  const providers = createProviders({
+    getCatalogue: () => catalogue,
+    getOptions: () => options,
+    complete,
+    resolveModel,
+    reportMeta: (next) => { meta = { ...meta, ...next } },
+  })
 
-  const baseline = baselineSkills()
-
-  // Families are lexical by default and embedding-backed on request.
-  // Only an embedding-model failure reaches the lexical fallback; nothing
-  // needs to be installed for it.
-  let clusters
-  if (options.cluster === 'embed') {
-    clusters = await embedClusters(baseline, { model: options.embedModel })
-  } else if (options.cluster === 'lexical') {
-    clusters = lexicalClusters(baseline)
-  }
-  if (clusters === undefined) clusters = lexicalClusters(baseline)
-  const menu = buildMenu(baseline, clusters, MENU_PER_FAMILY, MENU_MAX_LINES)
-  const candidates = await polisher.polish(ctx, selection, menu)
-
-  // The judge must see what each skill actually does; without it, it can only
-  // judge whether a task sounds plausible, not whether the skill can do it.
-  const hints = new Map()
-  for (const skill of baseline) {
-    const raw = (skill.whenToUse || skill.description || '').replace(/\s+/g, ' ').trim()
-    hints.set(skill.name, raw.length > 160 ? raw.slice(0, 159) + '…' : raw)
-  }
-  for (const candidate of candidates) {
-    const own = {}
-    for (const name of candidate.skills) {
-      const hint = hints.get(name)
-      if (hint !== undefined) own[name] = hint
+  const results = await Promise.allSettled(providers.map((provider) => provider.fetch(ctx)))
+  const candidates = []
+  const used = []
+  for (let i = 0; i < results.length; i += 1) {
+    const result = results[i]
+    const provider = providers[i]
+    if (result.status === 'fulfilled') {
+      if (result.value.length > 0) {
+        candidates.push(...result.value)
+        used.push(provider.id)
+      }
+    } else {
+      console.log('[skill-recommend] provider failed:', provider.id, String(result.reason && result.reason.message ? result.reason.message : result.reason))
     }
-    candidate.hints = own
   }
 
-  const judgments = await judge.judge(ctx, selection, candidates)
-
-  const byIndex = new Map()
-  for (const judgment of judgments) byIndex.set(Number(judgment.index), judgment)
-
-  const scored = []
-  for (let i = 0; i < candidates.length; i += 1) {
-    const judgment = byIndex.get(i + 1)
-    if (judgment === undefined) continue
-    const candidate = candidates[i]
-    const executable = Number(judgment.executable) || 0
-    const value = Number(judgment.value) || 0
-    const fit = Number(judgment.fit) || 0
-    const capability = Number(judgment.capability ?? judgment.k) || 0
-    // A task the named skill cannot carry out is worth nothing however
-    // attractive it reads, so capability gates the row outright.
-    const usable = judgment.verdict !== 'reject' && capability >= CAPABILITY_FLOOR
-    scored.push({
-      title: String(candidate.title || ''),
-      skills: Array.isArray(candidate.skills) ? candidate.skills : [],
-      needs: String(candidate.needs || ''),
-      cluster: String(candidate.cluster || familyOf(candidate.skills[0] || 'misc')),
-      type: candidate.type === 'maintenance' ? 'maintenance' : 'opportunity',
-      capability,
-      score: Math.round(executable * 0.3 + value * 0.2 + fit * 0.25 + capability * 0.25),
-      verdict: usable ? String(judgment.verdict || 'maybe') : 'reject',
-      reason: String(judgment.reason || ''),
-    })
-  }
+  const scored = scoreCandidates(candidates, {
+    now: Date.now(),
+    recentRounds: recentRounds.map((round) => [...round]),
+    seenIds: new Set(Object.keys(seenItems)),
+  })
 
   return {
     at: Date.now(),
     signature: poolKey(options),
-    backend: { polish: polisher.name, judge: judge.name },
-    model: needsModel ? selection.provider + '/' + selection.model : null,
-    catalogued: catalogue.visible,
+    backend: meta.backend,
+    model: meta.model,
+    providers: used,
+    catalogued: catalogue === undefined ? 0 : catalogue.visible,
     scored,
   }
 }
@@ -397,6 +374,8 @@ async function buildPool(ctx, options) {
  */
 function poolKey(options) {
   return [
+    // Bumping this invalidates pools built by an older candidate shape.
+    'v2',
     signatureOf(baselineSkills()),
     options.cluster,
     options.embedModel,
@@ -449,6 +428,50 @@ async function persistPool(built) {
     await writeFile(poolCacheFile(built.signature), JSON.stringify(built), 'utf8')
   } catch (error) {
     console.log('[skill-recommend] pool cache write failed:', String(error && error.message ? error.message : error))
+  }
+}
+
+/** Path of the seen ledger. */
+function seenFile() {
+  return join(poolCacheDir(), 'seen.json')
+}
+
+/**
+ * Load the seen ledger.
+ *
+ * Missing or corrupt is not an error: the ledger is an optimisation for
+ * freshness, and starting empty only means the first card may repeat something.
+ *
+ * @returns nothing; sets `seenItems`.
+ */
+async function loadSeen() {
+  try {
+    const raw = await readFile(seenFile(), 'utf8')
+    const parsed = JSON.parse(raw)
+    if (parsed && typeof parsed.items === 'object' && parsed.items !== null) {
+      seenItems = parsed.items
+      console.log('[skill-recommend] seen ledger loaded:', Object.keys(seenItems).length, 'entries')
+    }
+  } catch {
+    // No ledger yet.
+  }
+}
+
+/** Persist the seen ledger, trimming the oldest half when it overflows. */
+async function persistSeen() {
+  try {
+    const ids = Object.keys(seenItems)
+    if (ids.length > SEEN_LIMIT) {
+      ids.sort((a, b) => (seenItems[a] ?? 0) - (seenItems[b] ?? 0))
+      const drop = Math.floor(ids.length / 2)
+      const kept = {}
+      for (let i = drop; i < ids.length; i += 1) kept[ids[i]] = seenItems[ids[i]]
+      seenItems = kept
+    }
+    await mkdir(poolCacheDir(), { recursive: true })
+    await writeFile(seenFile(), JSON.stringify({ items: seenItems }), 'utf8')
+  } catch (error) {
+    console.log('[skill-recommend] seen ledger write failed:', String(error && error.message ? error.message : error))
   }
 }
 
@@ -530,58 +553,33 @@ function overlayCandidates() {
  * @returns chosen rows, or a silent result when nothing passes on merit.
  */
 export function selectFromPool(built, session, shuffle) {
-  const now = Date.now()
-  const shown = recentlyShown()
-
   // Workspace overlay: cheap, so a workspace switch never rebuilds the pool.
-  const pool = built.scored.concat(overlayCandidates())
+  const pool = built.scored.concat(overlayCandidates().map(candidateFromSkill))
 
-  const eligible = pool
-    .filter((candidate) => candidate.verdict !== 'reject'
-      && candidate.score >= SILENCE_FLOOR
-      && (candidate.capability ?? 100) >= CAPABILITY_FLOOR)
-    .map((candidate) => {
-      let effective = candidate.score
-      if (candidate.skills.some((name) => shown.has(name))) effective -= NOVELTY_PENALTY
-      const last = clusterLastUsed.get(candidate.cluster)
-      if (last !== undefined && now - last < CLUSTER_COOLDOWN_MS) effective -= CLUSTER_COOLDOWN_PENALTY
-      return { ...candidate, effective }
-    })
-    .sort((a, b) => b.effective - a.effective || a.title.localeCompare(b.title))
-
+  const eligible = pool.filter((candidate) => (candidate.meta?.capability ?? 100) >= CAPABILITY_FLOOR)
   if (eligible.length === 0) return { rows: [], silent: true }
 
-  const window = eligible.slice(0, POOL_WINDOW)
-  const size = window.length
+  // Order the whole window once with MMR, then page through it.
+  //
+  // Rotating the input before selecting does nothing: MMR still picks the
+  // global best three, so every cursor returned the same card. Paging an
+  // ordered list is what makes "换一换" actually change the rows.
+  const ordered = selectRows(eligible.slice(0, POOL_WINDOW), { limit: POOL_WINDOW })
+  if (ordered.length === 0) return { rows: [], silent: true }
+
+  const pages = Math.max(1, Math.ceil(ordered.length / FINAL_COUNT))
   // A caller-supplied cursor wins, so a retried request cannot advance twice.
   if (typeof session.cursor === 'number') session.offset = session.cursor
-  else if (shuffle) session.offset = (session.offset + 1) % size
-  const offset = session.offset % size
-  const rotated = window.slice(offset).concat(window.slice(0, offset))
+  else if (shuffle) session.offset = (session.offset + 1) % pages
+  const page = ((session.offset % pages) + pages) % pages
 
-  // One row per cluster, plus a maintenance seat when the pool offers one.
-  const chosen = []
-  const clusters = new Set()
-  // One row per skill as well: the model can propose two different tasks from
-  // the same skill, and showing both wastes a third of the card.
-  const usedSkills = new Set()
-  const maintenance = rotated.find((candidate) => candidate.type === 'maintenance')
-  if (maintenance !== undefined) {
-    chosen.push(maintenance)
-    clusters.add(maintenance.cluster)
-    for (const name of maintenance.skills || []) usedSkills.add(name)
-  }
-  for (const candidate of rotated) {
-    if (chosen.length >= FINAL_COUNT) break
-    if (chosen.includes(candidate)) continue
-    if (clusters.has(candidate.cluster)) continue
-    if ((candidate.skills || []).some((name) => usedSkills.has(name))) continue
-    chosen.push(candidate)
-    clusters.add(candidate.cluster)
-    for (const name of candidate.skills || []) usedSkills.add(name)
+  const start = page * FINAL_COUNT
+  const rows = ordered.slice(start, start + FINAL_COUNT)
+  if (rows.length < FINAL_COUNT && ordered.length > rows.length) {
+    rows.push(...ordered.slice(0, FINAL_COUNT - rows.length))
   }
 
-  return { rows: chosen.slice(0, FINAL_COUNT), silent: false }
+  return { rows, silent: rows.length === 0 }
 }
 
 /** Shape one response from a selection. */
@@ -602,12 +600,13 @@ function toPayload(built, session, shuffle) {
     offset: session.offset,
     recommendations: outcome.rows.map((row) => ({
       title: row.title,
-      skill: row.skills[0] || '',
-      skills: row.skills,
-      needs: row.needs,
-      score: row.score,
-      reason: row.reason,
-      prompt: '用 ' + (row.skills[0] || '这个 skill') + ' 帮我做一件事：' + row.title,
+      skill: row.meta?.skill || (row.meta?.skills?.[0] ?? ''),
+      skills: row.meta?.skills || [],
+      needs: row.meta?.needs || '',
+      score: Math.round((row.score ?? 0) * 100),
+      reason: row.meta?.reason || '',
+      prompt: row.prompt,
+      provider: row.provider,
     })),
   }
 }
@@ -699,6 +698,7 @@ export async function apply(ctx, config = {}) {
       : 'Xenova/multilingual-e5-small',
   }
 
+  await loadSeen()
   await publishFrom(ctx, { cwd: process.cwd() }, 'global')
 
   ctx.on('agent/created', (payload) => {
